@@ -1,0 +1,18 @@
+# Local downloaded jailbreak / KOReader binaries (too large for git)
+kindle-packages/
+
+# Runtime SQLite database and generated data
+nas-server/data/
+data/
+
+# Python caches & virtualenvs
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.venv/
+venv/
+
+# macOS metadata
+.DS_Store
+*.swp

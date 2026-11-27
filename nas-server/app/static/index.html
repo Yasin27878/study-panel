@@ -1,0 +1,888 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>Kindle 每日计划看板 · 家长端</title>
+  <style>
+    :root {
+      --bg: #f5f3ee;
+      --card: #ffffff;
+      --border: #e4dfd5;
+      --text: #1f252b;
+      --muted: #6c727a;
+      --accent: #2d6a4f;
+      --accent-soft: #e9f3ee;
+      --warm: #d97706;
+      --warm-soft: #fef6e7;
+      --danger: #c0392b;
+      --danger-soft: #fdecea;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      padding-bottom: 40px;
+    }
+    header {
+      background: #1f252b;
+      color: #fff;
+      padding: 16px 20px;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      box-shadow: 0 2px 10px rgba(0,0,0,0.08);
+    }
+    .header-inner {
+      max-width: 920px;
+      margin: 0 auto;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand { font-size: 18px; font-weight: 700; display: flex; align-items: center; gap: 8px; }
+    .sub-badge { font-size: 12px; background: rgba(255,255,255,0.16); padding: 3px 10px; border-radius: 999px; }
+    .container { max-width: 920px; margin: 16px auto; padding: 0 14px; }
+    .tabs {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 8px;
+      margin-bottom: 16px;
+      background: #eae6dd;
+      padding: 6px;
+      border-radius: 12px;
+    }
+    .tab-btn {
+      border: none;
+      background: transparent;
+      padding: 10px 6px;
+      border-radius: 9px;
+      font-size: 14px;
+      font-weight: 600;
+      color: var(--muted);
+      cursor: pointer;
+      transition: all .15s;
+    }
+    .tab-btn.active { background: var(--card); color: var(--text); box-shadow: 0 1px 4px rgba(0,0,0,0.08); }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px;
+      margin-bottom: 14px;
+      box-shadow: 0 1px 3px rgba(0,0,0,0.03);
+    }
+    .card-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      margin-bottom: 12px;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .card-title { font-size: 16px; font-weight: 700; margin: 0; }
+    .progress-bar-wrap { background: #ebe7df; border-radius: 999px; height: 10px; overflow: hidden; margin-top: 8px; }
+    .progress-bar-fill { background: var(--accent); height: 100%; width: 0%; transition: width .25s ease; }
+    textarea, input[type="text"], input[type="number"], input[type="time"], input[type="password"], select {
+      width: 100%;
+      padding: 10px 12px;
+      border: 1px solid #d5cfc4;
+      border-radius: 10px;
+      font-size: 14px;
+      font-family: inherit;
+      background: #fff;
+      color: var(--text);
+    }
+    textarea:focus, input:focus, select:focus { outline: 2px solid var(--accent); border-color: transparent; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .row > .grow { flex: 1; min-width: 140px; }
+    .btn {
+      border: none;
+      border-radius: 10px;
+      padding: 9px 14px;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      white-space: nowrap;
+    }
+    .btn-primary { background: var(--accent); color: #fff; }
+    .btn-warm { background: var(--warm); color: #fff; }
+    .btn-ghost { background: #efece6; color: var(--text); }
+    .btn-danger { background: var(--danger-soft); color: var(--danger); }
+    .btn-sm { padding: 6px 10px; font-size: 12px; border-radius: 8px; }
+    .list { display: flex; flex-direction: column; gap: 8px; }
+    .item {
+      border: 1px solid var(--border);
+      border-radius: 11px;
+      padding: 10px 12px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      background: #fcfbf9;
+    }
+    .item.done { opacity: 0.65; background: #f6f6f4; }
+    .item.done .item-title { text-decoration: line-through; }
+    .item-left { display: flex; align-items: center; gap: 10px; flex: 1; min-width: 0; }
+    .item-title { font-size: 15px; font-weight: 600; word-break: break-word; }
+    .item-meta { font-size: 12px; color: var(--muted); display: flex; gap: 6px; flex-wrap: wrap; margin-top: 2px; }
+    .tag { display: inline-block; padding: 1px 7px; border-radius: 6px; background: var(--accent-soft); color: var(--accent); font-size: 11px; font-weight: 600; }
+    .tag-warm { background: var(--warm-soft); color: #b45309; }
+    .checkbox-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      border: 2px solid #8c929a;
+      background: #fff;
+      cursor: pointer;
+      flex-shrink: 0;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      color: #fff;
+    }
+    .checkbox-btn.checked { background: var(--accent); border-color: var(--accent); }
+    .quote-chip {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 8px 10px;
+      background: var(--warm-soft);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+    }
+    .weekday-pills { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; }
+    .day-pill {
+      border: 1px solid var(--border);
+      background: #f8f6f2;
+      padding: 6px 11px;
+      border-radius: 999px;
+      font-size: 13px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .day-pill.active { background: #1f252b; color: #fff; border-color: #1f252b; }
+    .wk-checks { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+    .wk-checks label {
+      font-size: 12px;
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      background: #f2efe9;
+      padding: 4px 8px;
+      border-radius: 7px;
+      cursor: pointer;
+    }
+    .preview-box {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 10px;
+    }
+    .preview-img {
+      width: 100%;
+      max-width: 420px;
+      border: 8px solid #2b2f36;
+      border-radius: 14px;
+      background: #fff;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.12);
+    }
+    .toast {
+      position: fixed;
+      bottom: 20px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: #1f252b;
+      color: #fff;
+      padding: 10px 18px;
+      border-radius: 999px;
+      font-size: 13px;
+      z-index: 100;
+      display: none;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.2);
+    }
+    .pin-banner {
+      background: var(--warm-soft);
+      border: 1px solid #f5d08a;
+      border-radius: var(--radius);
+      padding: 14px;
+      margin-bottom: 14px;
+      display: none;
+    }
+    .muted { color: var(--muted); font-size: 13px; }
+    @media (max-width: 600px) {
+      .tab-btn { font-size: 13px; padding: 9px 4px; }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <div class="brand">
+        <span>Kindle 每日计划看板</span>
+        <span class="sub-badge" id="hdrDate">加载中...</span>
+      </div>
+      <div class="row">
+        <span class="sub-badge" id="hdrStats">0/0</span>
+        <button class="btn btn-ghost btn-sm" onclick="refreshAll()">刷新</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <div class="pin-banner" id="pinBanner">
+      <div class="row">
+        <span style="font-weight:700;">已启用家长口令保护：</span>
+        <div class="grow"><input type="password" id="pinInput" placeholder="输入 ADMIN_PIN 解锁编辑" /></div>
+        <button class="btn btn-primary btn-sm" onclick="loginPin()">验证口令</button>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="today" onclick="switchTab('today', this)">今日计划</button>
+      <button class="tab-btn" data-tab="templates" onclick="switchTab('templates', this)">每日模板</button>
+      <button class="tab-btn" data-tab="timetable" onclick="switchTab('timetable', this)">课程表</button>
+      <button class="tab-btn" data-tab="preview" onclick="switchTab('preview', this)">提醒与锁屏</button>
+    </div>
+
+    <!-- TAB 1: 今日计划 -->
+    <section class="panel active" id="tab-today">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title" id="childHeader">今日任务完成进度</h2>
+          <span class="tag" id="progressText">0%</span>
+        </div>
+        <div class="progress-bar-wrap"><div class="progress-bar-fill" id="progressBar"></div></div>
+        <p class="muted" style="margin:8px 0 0;" id="todayTimetableSummary"></p>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">爸爸妈妈鼓励的话</h2>
+          <button class="btn btn-warm btn-sm" onclick="saveEncouragement()">更新到锁屏</button>
+        </div>
+        <textarea id="encouragementInput" rows="2" placeholder="写一句鼓励闺女的话..."></textarea>
+        <div style="margin-top:10px;">
+          <div class="row" style="margin-bottom:8px;">
+            <span class="muted">常用鼓励语库（点击直接选用）：</span>
+            <button class="btn btn-ghost btn-sm" onclick="addEncouragementPreset()">存为常用语</button>
+          </div>
+          <div class="list" id="encouragementList"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">今日 Todo 任务</h2>
+          <button class="btn btn-ghost btn-sm" onclick="applyTemplatesToday()">从模板补齐今日</button>
+        </div>
+        <div class="row" style="margin-bottom:12px;">
+          <div class="grow"><input type="text" id="newTodoTitle" placeholder="新增今日临时任务，例如：背诵《望庐山瀑布》" /></div>
+          <select id="newTodoCat" style="width:92px;">
+            <option value="学习">学习</option>
+            <option value="阅读">阅读</option>
+            <option value="习惯">习惯</option>
+            <option value="兴趣">兴趣</option>
+          </select>
+          <input type="text" id="newTodoTime" placeholder="时间如 19:30" style="width:110px;" />
+          <button class="btn btn-primary" onclick="addTodo()">添加</button>
+        </div>
+        <div class="list" id="todoList"></div>
+      </div>
+    </section>
+
+    <!-- TAB 2: 每日固定模板 -->
+    <section class="panel" id="tab-templates">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">新增固定任务模板（按星期自动生成）</h2>
+        </div>
+        <div class="row" style="margin-bottom:8px;">
+          <div class="grow"><input type="text" id="tplTitle" placeholder="固定任务名称，例如：练琴 20 分钟" /></div>
+          <select id="tplCat" style="width:92px;">
+            <option value="学习">学习</option>
+            <option value="阅读">阅读</option>
+            <option value="习惯">习惯</option>
+            <option value="兴趣">兴趣</option>
+          </select>
+          <input type="text" id="tplTime" placeholder="建议时间 19:00" style="width:120px;" />
+        </div>
+        <div class="wk-checks" id="tplWeekdays">
+          <label><input type="checkbox" value="1" checked />周一</label>
+          <label><input type="checkbox" value="2" checked />周二</label>
+          <label><input type="checkbox" value="3" checked />周三</label>
+          <label><input type="checkbox" value="4" checked />周四</label>
+          <label><input type="checkbox" value="5" checked />周五</label>
+          <label><input type="checkbox" value="6" checked />周六</label>
+          <label><input type="checkbox" value="7" checked />周日</label>
+        </div>
+        <div class="row" style="margin-top:8px;">
+          <button class="btn btn-primary" onclick="addTemplate()">保存模板并加入今日</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">已配置模板列表</h2>
+        </div>
+        <div class="list" id="templateList"></div>
+      </div>
+    </section>
+
+    <!-- TAB 3: 课程表 -->
+    <section class="panel" id="tab-timetable">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">每周课程表管理</h2>
+          <button class="btn btn-primary btn-sm" onclick="saveCurrentTimetable()">保存当天课表</button>
+        </div>
+        <div class="weekday-pills" id="ttWeekPills"></div>
+        <div class="list" id="ttEditorList"></div>
+        <div class="row" style="margin-top:12px;">
+          <button class="btn btn-ghost" onclick="addTimetableRow()">+ 增加一节课</button>
+          <button class="btn btn-primary" onclick="saveCurrentTimetable()">保存这天课表</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head"><h2 class="card-title">课表与显示偏好设置</h2></div>
+        <div class="row">
+          <div class="grow">
+            <label class="muted">晚上几点后锁屏切换显示「明日课程预览」（写 24 则始终显示今天）</label>
+            <input type="number" id="eveningHourInput" min="0" max="24" />
+          </div>
+          <div class="grow">
+            <label class="muted">孩子昵称</label>
+            <input type="text" id="childNameInput" />
+          </div>
+          <div class="grow">
+            <label class="muted">寄语标题</label>
+            <input type="text" id="parentTitleInput" />
+          </div>
+        </div>
+        <div style="margin-top:10px;">
+          <button class="btn btn-primary btn-sm" onclick="saveGeneralSettings()">保存设置</button>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: 提醒与锁屏预览 -->
+    <section class="panel" id="tab-preview">
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">向 Kindle 发送弹窗提醒</h2>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <div class="grow"><input type="text" id="remMsg" placeholder="输入提醒内容，例如：19:30 到点练琴啦~" /></div>
+          <input type="text" id="remTime" placeholder="时间如 19:30（留空立即）" style="width:170px;" />
+          <button class="btn btn-warm" onclick="sendReminder()">发送提醒</button>
+        </div>
+        <p class="muted" style="margin:0 0 8px;">说明：Kindle 在看书联网同步或唤醒时会自动弹出未确认的提醒；若无 Wi-Fi 会在下次连网时弹出。</p>
+        <div class="list" id="reminderList"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">每日定时弹窗规则 & 护眼休息设置</h2>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <div class="grow"><input type="text" id="ruleMsg" placeholder="例如：收拾书包检查明天课本，准备睡觉啦" /></div>
+          <input type="text" id="ruleTime" placeholder="20:30" style="width:90px;" />
+          <button class="btn btn-primary btn-sm" onclick="addReminderRule()">添加每日规则</button>
+        </div>
+        <div class="wk-checks" id="ruleWeekdays">
+          <label><input type="checkbox" value="1" checked />一</label>
+          <label><input type="checkbox" value="2" checked />二</label>
+          <label><input type="checkbox" value="3" checked />三</label>
+          <label><input type="checkbox" value="4" checked />四</label>
+          <label><input type="checkbox" value="5" checked />五</label>
+          <label><input type="checkbox" value="6" checked />六</label>
+          <label><input type="checkbox" value="7" checked />日</label>
+        </div>
+        <div class="list" id="ruleList" style="margin-top:8px;"></div>
+        <div class="row" style="margin-top:12px; padding-top:10px; border-top:1px solid var(--border);">
+          <span class="muted">连续阅读护眼提醒默认间隔（分钟，0为关闭）：</span>
+          <input type="number" id="restMinutesInput" min="0" max="180" style="width:90px;" />
+          <button class="btn btn-ghost btn-sm" onclick="saveRestMinutes()">保存间隔</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
+          <h2 class="card-title">Kindle PW3 实时锁屏预览 (1072×1448)</h2>
+          <button class="btn btn-primary btn-sm" onclick="reloadLockscreen()">刷新预览</button>
+        </div>
+        <div class="preview-box">
+          <img id="lockscreenPreview" class="preview-img" src="/api/lockscreen.png" alt="Kindle 锁屏预览" />
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script>
+    const DAY_NAMES = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+    let stateData = null;
+    let allTimetable = [];
+    let selectedWeekday = 1;
+    let adminPin = localStorage.getItem("kindle_planner_pin") || "";
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(window._toastTimer);
+      window._toastTimer = setTimeout(() => { el.style.display = "none"; }, 2400);
+    }
+
+    async function api(url, opts = {}) {
+      const headers = Object.assign({ "Content-Type": "application/json" }, opts.headers || {});
+      if (adminPin) headers["X-Admin-Pin"] = adminPin;
+      const res = await fetch(url, Object.assign({}, opts, { headers }));
+      if (res.status === 401) {
+        document.getElementById("pinBanner").style.display = "block";
+        throw new Error("需要验证家长口令 (ADMIN_PIN)");
+      }
+      if (!res.ok) {
+        let detail = "请求失败";
+        try { const err = await res.json(); detail = err.detail || detail; } catch (_) {}
+        throw new Error(detail);
+      }
+      return res.json();
+    }
+
+    async function loginPin() {
+      const pin = document.getElementById("pinInput").value.trim();
+      try {
+        await api("/api/admin/login", { method: "POST", body: JSON.stringify({ pin }) });
+        adminPin = pin;
+        localStorage.setItem("kindle_planner_pin", pin);
+        document.getElementById("pinBanner").style.display = "none";
+        showToast("口令验证成功");
+        refreshAll();
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    function switchTab(name, btn) {
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+      document.querySelectorAll(".panel").forEach(p => p.classList.remove("active"));
+      btn.classList.add("active");
+      document.getElementById("tab-" + name).classList.add("active");
+      if (name === "preview") reloadLockscreen();
+    }
+
+    function reloadLockscreen() {
+      const img = document.getElementById("lockscreenPreview");
+      img.src = "/api/lockscreen.png?t=" + Date.now();
+    }
+
+    function esc(s) {
+      return String(s || "").replace(/[&<>"']/g, c => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[c]));
+    }
+
+    function renderState() {
+      if (!stateData) return;
+      document.getElementById("hdrDate").textContent = `${stateData.date} ${stateData.weekday_cn}`;
+      document.getElementById("hdrStats").textContent = `${stateData.stats.done}/${stateData.stats.total}`;
+      document.getElementById("childHeader").textContent = `${stateData.settings.child_name} 的今日完成度 (${stateData.stats.done}/${stateData.stats.total})`;
+      document.getElementById("progressText").textContent = `${stateData.stats.percent}%`;
+      document.getElementById("progressBar").style.width = `${stateData.stats.percent}%`;
+
+      document.getElementById("encouragementInput").value = stateData.settings.encouragement || "";
+      document.getElementById("childNameInput").value = stateData.settings.child_name || "";
+      document.getElementById("parentTitleInput").value = stateData.settings.parent_title || "";
+      document.getElementById("eveningHourInput").value = stateData.settings.evening_switch_hour;
+      document.getElementById("restMinutesInput").value = stateData.settings.rest_reminder_minutes;
+
+      const courses = stateData.active_timetable || [];
+      const ttText = courses.length
+        ? `${stateData.active_timetable_title}：` + courses.map(c => c.subject + (c.note ? `(${c.note})` : "")).join(" · ")
+        : `${stateData.active_timetable_title}：今日休息，无学校课程`;
+      document.getElementById("todayTimetableSummary").textContent = ttText;
+
+      const todoEl = document.getElementById("todoList");
+      if (!stateData.todos.length) {
+        todoEl.innerHTML = `<div class="muted">今天还没有待办任务，在上方添加一个吧~</div>`;
+      } else {
+        todoEl.innerHTML = stateData.todos.map(t => `
+          <div class="item ${t.done ? "done" : ""}">
+            <div class="item-left">
+              <button class="checkbox-btn ${t.done ? "checked" : ""}" onclick="toggleTodo(${t.id}, ${!t.done})">${t.done ? "✓" : ""}</button>
+              <div>
+                <div class="item-title">${esc(t.title)}</div>
+                <div class="item-meta">
+                  <span class="tag">${esc(t.category || "学习")}</span>
+                  ${t.time_hint ? `<span class="tag tag-warm">${esc(t.time_hint)}</span>` : ""}
+                  ${t.template_id ? `<span>固定</span>` : `<span>临时</span>`}
+                </div>
+              </div>
+            </div>
+            <button class="btn btn-danger btn-sm" onclick="deleteTodo(${t.id})">删除</button>
+          </div>
+        `).join("");
+      }
+    }
+
+    async function loadEncouragements() {
+      const rows = await api("/api/encouragements");
+      const el = document.getElementById("encouragementList");
+      el.innerHTML = rows.map(r => `
+        <div class="quote-chip">
+          <span style="flex:1; cursor:pointer;" onclick="applyQuote(${JSON.stringify(r.text)})">${esc(r.text)}</span>
+          <button class="btn btn-ghost btn-sm" onclick="applyQuote(${JSON.stringify(r.text)})">选用</button>
+          <button class="btn btn-danger btn-sm" onclick="deleteQuote(${r.id})">删</button>
+        </div>
+      `).join("");
+    }
+
+    async function applyQuote(text) {
+      document.getElementById("encouragementInput").value = text;
+      await saveEncouragement();
+    }
+
+    async function saveEncouragement() {
+      const text = document.getElementById("encouragementInput").value.trim();
+      if (!text) return showToast("请输入鼓励的话");
+      try {
+        await api("/api/settings", { method: "PUT", body: JSON.stringify({ encouragement: text }) });
+        showToast("已更新鼓励语并同步锁屏");
+        await refreshStateOnly();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function addEncouragementPreset() {
+      const text = document.getElementById("encouragementInput").value.trim();
+      if (!text) return showToast("先在输入框写一句话吧");
+      try {
+        await api("/api/encouragements", { method: "POST", body: JSON.stringify({ text }) });
+        showToast("已存入常用语库");
+        await loadEncouragements();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function deleteQuote(id) {
+      try {
+        await api(`/api/encouragements/${id}`, { method: "DELETE" });
+        await loadEncouragements();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function addTodo() {
+      const title = document.getElementById("newTodoTitle").value.trim();
+      const category = document.getElementById("newTodoCat").value;
+      const time_hint = document.getElementById("newTodoTime").value.trim();
+      if (!title) return showToast("请填写任务内容");
+      try {
+        await api("/api/todos", { method: "POST", body: JSON.stringify({ title, category, time_hint }) });
+        document.getElementById("newTodoTitle").value = "";
+        document.getElementById("newTodoTime").value = "";
+        showToast("已添加任务");
+        await refreshStateOnly();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function toggleTodo(id, done) {
+      try {
+        await api(`/api/todos/${id}/toggle`, { method: "POST", body: JSON.stringify({ done }) });
+        await refreshStateOnly();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function deleteTodo(id) {
+      try {
+        await api(`/api/todos/${id}`, { method: "DELETE" });
+        await refreshStateOnly();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function applyTemplatesToday() {
+      try {
+        const res = await api("/api/templates/apply-today", { method: "POST" });
+        showToast(`已从模板补齐 ${res.added} 项任务`);
+        await refreshStateOnly();
+      } catch (e) { showToast(e.message); }
+    }
+
+    function getCheckedDays(containerId) {
+      const boxes = document.querySelectorAll(`#${containerId} input[type="checkbox"]:checked`);
+      return Array.from(boxes).map(b => b.value).join(",");
+    }
+
+    async function loadTemplates() {
+      const rows = await api("/api/templates");
+      const el = document.getElementById("templateList");
+      if (!rows.length) {
+        el.innerHTML = `<div class="muted">暂无固定模板</div>`;
+        return;
+      }
+      el.innerHTML = rows.map(t => {
+        const dayLabels = t.weekdays.split(",").filter(Boolean).map(d => DAY_NAMES[Number(d)] || d).join(" ");
+        return `
+          <div class="item">
+            <div class="item-left">
+              <button class="checkbox-btn ${t.enabled ? "checked" : ""}" onclick="toggleTemplate(${t.id}, ${!t.enabled})">${t.enabled ? "✓" : ""}</button>
+              <div>
+                <div class="item-title">${esc(t.title)}</div>
+                <div class="item-meta">
+                  <span class="tag">${esc(t.category)}</span>
+                  ${t.time_hint ? `<span class="tag tag-warm">${esc(t.time_hint)}</span>` : ""}
+                  <span>${esc(dayLabels)}</span>
+                </div>
+              </div>
+            </div>
+            <button class="btn btn-danger btn-sm" onclick="deleteTemplate(${t.id})">删除</button>
+          </div>
+        `;
+      }).join("");
+    }
+
+    async function addTemplate() {
+      const title = document.getElementById("tplTitle").value.trim();
+      const category = document.getElementById("tplCat").value;
+      const time_hint = document.getElementById("tplTime").value.trim();
+      const weekdays = getCheckedDays("tplWeekdays") || "1,2,3,4,5,6,7";
+      if (!title) return showToast("请输入模板任务名");
+      try {
+        await api("/api/templates", {
+          method: "POST",
+          body: JSON.stringify({ title, category, time_hint, weekdays, apply_today: true })
+        });
+        document.getElementById("tplTitle").value = "";
+        document.getElementById("tplTime").value = "";
+        showToast("已添加固定模板");
+        await Promise.all([loadTemplates(), refreshStateOnly()]);
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function toggleTemplate(id, enabled) {
+      try {
+        await api(`/api/templates/${id}`, { method: "PATCH", body: JSON.stringify({ enabled }) });
+        await loadTemplates();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function deleteTemplate(id) {
+      try {
+        await api(`/api/templates/${id}`, { method: "DELETE" });
+        await loadTemplates();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function loadTimetable() {
+      allTimetable = await api("/api/timetable");
+      renderTimetableWeekPills();
+      renderTimetableEditor();
+    }
+
+    function renderTimetableWeekPills() {
+      const el = document.getElementById("ttWeekPills");
+      el.innerHTML = [1,2,3,4,5,6,7].map(d => `
+        <button class="day-pill ${selectedWeekday === d ? "active" : ""}" onclick="selectTimetableDay(${d})">${DAY_NAMES[d]}</button>
+      `).join("");
+    }
+
+    function selectTimetableDay(day) {
+      selectedWeekday = day;
+      renderTimetableWeekPills();
+      renderTimetableEditor();
+    }
+
+    function renderTimetableEditor() {
+      const rows = allTimetable.filter(r => r.weekday === selectedWeekday);
+      const el = document.getElementById("ttEditorList");
+      if (!rows.length) {
+        el.innerHTML = `<div class="muted">${DAY_NAMES[selectedWeekday]}暂无课程，点下面按钮可添加课程。</div>`;
+        return;
+      }
+      el.innerHTML = rows.map((r, idx) => `
+        <div class="row tt-row" style="margin-bottom:6px;">
+          <input type="text" class="tt-label" value="${esc(r.period_label)}" placeholder="第${idx+1}节" style="width:95px;" />
+          <div class="grow"><input type="text" class="tt-subject" value="${esc(r.subject)}" placeholder="科目名，如语文" /></div>
+          <div class="grow"><input type="text" class="tt-note" value="${esc(r.note || "")}" placeholder="带物品备注（可选）" /></div>
+          <button class="btn btn-danger btn-sm" onclick="this.parentElement.remove()">删</button>
+        </div>
+      `).join("");
+    }
+
+    function addTimetableRow() {
+      const el = document.getElementById("ttEditorList");
+      const count = el.querySelectorAll(".tt-row").length + 1;
+      if (count === 1 && el.querySelector(".muted")) el.innerHTML = "";
+      const div = document.createElement("div");
+      div.className = "row tt-row";
+      div.style.marginBottom = "6px";
+      div.innerHTML = `
+        <input type="text" class="tt-label" value="第${count}节" style="width:95px;" />
+        <div class="grow"><input type="text" class="tt-subject" value="" placeholder="科目名，如数学" /></div>
+        <div class="grow"><input type="text" class="tt-note" value="" placeholder="带物品备注（可选）" /></div>
+        <button class="btn btn-danger btn-sm" onclick="this.parentElement.remove()">删</button>
+      `;
+      el.appendChild(div);
+    }
+
+    async function saveCurrentTimetable() {
+      const rows = Array.from(document.querySelectorAll("#ttEditorList .tt-row"));
+      const items = rows.map((row, idx) => ({
+        period_order: idx + 1,
+        period_label: row.querySelector(".tt-label").value.trim() || `第${idx + 1}节`,
+        subject: row.querySelector(".tt-subject").value.trim(),
+        note: row.querySelector(".tt-note").value.trim(),
+      })).filter(i => i.subject);
+
+      try {
+        await api(`/api/timetable/${selectedWeekday}`, {
+          method: "PUT",
+          body: JSON.stringify({ items }),
+        });
+        showToast(`${DAY_NAMES[selectedWeekday]}课表已保存`);
+        await Promise.all([loadTimetable(), refreshStateOnly()]);
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function saveGeneralSettings() {
+      try {
+        await api("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            evening_switch_hour: Number(document.getElementById("eveningHourInput").value || 18),
+            child_name: document.getElementById("childNameInput").value.trim() || "小宝贝",
+            parent_title: document.getElementById("parentTitleInput").value.trim() || "爸爸妈妈的话",
+          }),
+        });
+        showToast("设置已保存");
+        await refreshStateOnly();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function saveRestMinutes() {
+      try {
+        await api("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            rest_reminder_minutes: Number(document.getElementById("restMinutesInput").value || 0),
+          }),
+        });
+        showToast("护眼提醒间隔已保存");
+        await refreshStateOnly();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function loadReminders() {
+      const [rems, rules] = await Promise.all([api("/api/reminders"), api("/api/reminder-rules")]);
+      const remEl = document.getElementById("reminderList");
+      remEl.innerHTML = rems.length ? rems.map(r => `
+        <div class="item">
+          <div>
+            <div class="item-title">${esc(r.message)}</div>
+            <div class="item-meta">
+              <span class="tag ${r.acked ? "" : "tag-warm"}">${r.acked ? "闺女已确认" : "待弹窗"}</span>
+              <span>${r.trigger_time ? "定时 " + esc(r.trigger_time) : "即时提醒"}</span>
+            </div>
+          </div>
+          <button class="btn btn-danger btn-sm" onclick="deleteReminder(${r.id})">删</button>
+        </div>
+      `).join("") : `<div class="muted">今天还没有发送过弹窗提醒。</div>`;
+
+      const ruleEl = document.getElementById("ruleList");
+      ruleEl.innerHTML = rules.length ? rules.map(r => {
+        const dayLabels = r.weekdays.split(",").filter(Boolean).map(d => DAY_NAMES[Number(d)] || d).join(" ");
+        return `
+          <div class="item">
+            <div>
+              <div class="item-title">${esc(r.trigger_time)} · ${esc(r.message)}</div>
+              <div class="item-meta"><span>${esc(dayLabels)}</span></div>
+            </div>
+            <button class="btn btn-danger btn-sm" onclick="deleteReminderRule(${r.id})">删</button>
+          </div>
+        `;
+      }).join("") : `<div class="muted">暂无每日定时提醒规则。</div>`;
+    }
+
+    async function sendReminder() {
+      const message = document.getElementById("remMsg").value.trim();
+      const trigger_time = document.getElementById("remTime").value.trim();
+      if (!message) return showToast("请输入提醒内容");
+      try {
+        await api("/api/reminders", { method: "POST", body: JSON.stringify({ message, trigger_time }) });
+        document.getElementById("remMsg").value = "";
+        document.getElementById("remTime").value = "";
+        showToast("提醒已加入队列");
+        await loadReminders();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function deleteReminder(id) {
+      try {
+        await api(`/api/reminders/${id}`, { method: "DELETE" });
+        await loadReminders();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function addReminderRule() {
+      const message = document.getElementById("ruleMsg").value.trim();
+      const trigger_time = document.getElementById("ruleTime").value.trim();
+      const weekdays = getCheckedDays("ruleWeekdays") || "1,2,3,4,5,6,7";
+      if (!message || !trigger_time) return showToast("请填写时间和提醒内容");
+      try {
+        await api("/api/reminder-rules", {
+          method: "POST",
+          body: JSON.stringify({ message, trigger_time, weekdays, enabled: true })
+        });
+        document.getElementById("ruleMsg").value = "";
+        document.getElementById("ruleTime").value = "";
+        showToast("已添加每日定时规则");
+        await loadReminders();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function deleteReminderRule(id) {
+      try {
+        await api(`/api/reminder-rules/${id}`, { method: "DELETE" });
+        await loadReminders();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function refreshStateOnly() {
+      stateData = await api("/api/state");
+      renderState();
+    }
+
+    async function refreshAll() {
+      try {
+        const health = await api("/api/health");
+        if (health.auth_required && !adminPin) {
+          document.getElementById("pinBanner").style.display = "block";
+        }
+        stateData = await api("/api/state");
+        selectedWeekday = stateData.weekday || 1;
+        renderState();
+        await Promise.all([loadEncouragements(), loadTemplates(), loadTimetable(), loadReminders()]);
+      } catch (e) {
+        showToast(e.message);
+      }
+    }
+
+    refreshAll();
+  </script>
+</body>
+</html>

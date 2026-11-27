@@ -1,0 +1,285 @@
+"""FastAPI backend for Kindle Planner (NAS Docker service)."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+from typing import Any
+
+from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi.responses import FileResponse
+from pydantic import BaseModel, Field
+
+from .db import PlannerDB
+from .renderer import render_lockscreen
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class SettingsUpdate(BaseModel):
+    child_name: str | None = None
+    parent_title: str | None = None
+    encouragement: str | None = None
+    evening_switch_hour: int | None = Field(default=None, ge=0, le=24)
+    rest_reminder_minutes: int | None = Field(default=None, ge=0, le=180)
+
+
+class TextItemCreate(BaseModel):
+    text: str = Field(min_length=1, max_length=300)
+
+
+class TimetableItem(BaseModel):
+    period_order: int = 1
+    period_label: str = Field(default="", max_length=24)
+    subject: str = Field(min_length=1, max_length=40)
+    note: str = Field(default="", max_length=60)
+
+
+class TimetableReplace(BaseModel):
+    items: list[TimetableItem]
+
+
+class TodoCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    category: str = Field(default="学习", max_length=20)
+    time_hint: str = Field(default="", max_length=20)
+    todo_date: str | None = None
+    sort_order: int = 100
+
+
+class TodoUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    category: str | None = Field(default=None, max_length=20)
+    time_hint: str | None = Field(default=None, max_length=20)
+    done: bool | None = None
+    sort_order: int | None = None
+
+
+class TodoToggleRequest(BaseModel):
+    done: bool | None = None
+
+
+class TemplateCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=120)
+    category: str = Field(default="学习", max_length=20)
+    time_hint: str = Field(default="", max_length=20)
+    weekdays: str = Field(default="1,2,3,4,5,6,7", max_length=20)
+    sort_order: int = 100
+    enabled: bool = True
+    apply_today: bool = True
+
+
+class TemplateUpdate(BaseModel):
+    title: str | None = Field(default=None, min_length=1, max_length=120)
+    category: str | None = Field(default=None, max_length=20)
+    time_hint: str | None = Field(default=None, max_length=20)
+    weekdays: str | None = Field(default=None, max_length=20)
+    sort_order: int | None = None
+    enabled: bool | None = None
+
+
+class ReminderCreate(BaseModel):
+    message: str = Field(min_length=1, max_length=300)
+    trigger_time: str = Field(default="", max_length=10)
+    target_date: str | None = None
+
+
+class ReminderRuleCreate(BaseModel):
+    message: str = Field(min_length=1, max_length=300)
+    trigger_time: str = Field(min_length=4, max_length=10)
+    weekdays: str = Field(default="1,2,3,4,5,6,7", max_length=20)
+    enabled: bool = True
+
+
+class PinLoginRequest(BaseModel):
+    pin: str = ""
+
+
+def create_app(db_path: str | Path | None = None) -> FastAPI:
+    app = FastAPI(title="Kindle Planner", version="1.0.0")
+    db = PlannerDB(db_path=db_path)
+
+    def _admin_pin() -> str:
+        return (os.environ.get("ADMIN_PIN") or "").strip()
+
+    def _device_token() -> str:
+        return (os.environ.get("DEVICE_TOKEN") or "").strip()
+
+    def require_admin(x_admin_pin: str = Header(default="")) -> None:
+        pin = _admin_pin()
+        if pin and x_admin_pin != pin:
+            raise HTTPException(status_code=401, detail="家长口令错误或未登录")
+
+    def require_device_or_admin(
+        x_device_token: str = Header(default=""),
+        x_admin_pin: str = Header(default=""),
+        token: str = "",
+    ) -> None:
+        dev_tok = _device_token()
+        if not dev_tok:
+            return
+        if x_device_token == dev_tok or token == dev_tok:
+            return
+        pin = _admin_pin()
+        if pin and x_admin_pin == pin:
+            return
+        raise HTTPException(status_code=401, detail="设备令牌校验失败")
+
+    @app.get("/", include_in_schema=False)
+    def index() -> FileResponse:
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/api/health")
+    def health() -> dict[str, Any]:
+        return {"ok": True, "auth_required": bool(_admin_pin())}
+
+    @app.post("/api/admin/login")
+    def admin_login(body: PinLoginRequest) -> dict[str, Any]:
+        pin = _admin_pin()
+        if not pin or body.pin == pin:
+            return {"ok": True, "auth_required": bool(pin)}
+        raise HTTPException(status_code=401, detail="口令不正确")
+
+    @app.get("/api/state", dependencies=[Depends(require_device_or_admin)])
+    def get_state() -> dict[str, Any]:
+        return db.get_state()
+
+    @app.get("/api/lockscreen.png", dependencies=[Depends(require_device_or_admin)])
+    def get_lockscreen() -> Response:
+        state = db.get_state()
+        png_bytes = render_lockscreen(state)
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store, max-age=0"},
+        )
+
+    @app.post("/api/todos/{todo_id}/toggle", dependencies=[Depends(require_device_or_admin)])
+    def toggle_todo(todo_id: int, body: TodoToggleRequest | None = None) -> dict[str, Any]:
+        done = body.done if body is not None else None
+        updated = db.toggle_todo(todo_id, done=done)
+        if not updated:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return {"ok": True, "todo": updated}
+
+    @app.post("/api/reminders/{reminder_id}/ack", dependencies=[Depends(require_device_or_admin)])
+    def ack_reminder(reminder_id: int) -> dict[str, Any]:
+        if not db.ack_reminder(reminder_id):
+            raise HTTPException(status_code=404, detail="提醒不存在")
+        return {"ok": True}
+
+    @app.put("/api/settings", dependencies=[Depends(require_admin)])
+    def update_settings(body: SettingsUpdate) -> dict[str, Any]:
+        return db.update_settings(body.model_dump(exclude_none=True))
+
+    @app.get("/api/encouragements")
+    def list_encouragements() -> list[dict[str, Any]]:
+        return db.list_encouragements()
+
+    @app.post("/api/encouragements", dependencies=[Depends(require_admin)])
+    def add_encouragement(body: TextItemCreate) -> dict[str, Any]:
+        return db.add_encouragement(body.text)
+
+    @app.delete("/api/encouragements/{item_id}", dependencies=[Depends(require_admin)])
+    def delete_encouragement(item_id: int) -> dict[str, Any]:
+        if not db.delete_encouragement(item_id):
+            raise HTTPException(status_code=404, detail="鼓励语不存在")
+        return {"ok": True}
+
+    @app.get("/api/timetable")
+    def list_timetable(weekday: int | None = None) -> list[dict[str, Any]]:
+        return db.list_timetable(weekday=weekday)
+
+    @app.put("/api/timetable/{weekday}", dependencies=[Depends(require_admin)])
+    def replace_timetable(weekday: int, body: TimetableReplace) -> list[dict[str, Any]]:
+        if weekday < 1 or weekday > 7:
+            raise HTTPException(status_code=400, detail="weekday 必须在 1..7 之间")
+        return db.replace_weekday_timetable(
+            weekday, [item.model_dump() for item in body.items]
+        )
+
+    @app.post("/api/todos", dependencies=[Depends(require_admin)])
+    def create_todo(body: TodoCreate) -> dict[str, Any]:
+        return db.create_todo(
+            title=body.title,
+            category=body.category,
+            time_hint=body.time_hint,
+            todo_date=body.todo_date,
+            sort_order=body.sort_order,
+        )
+
+    @app.patch("/api/todos/{todo_id}", dependencies=[Depends(require_admin)])
+    def update_todo(todo_id: int, body: TodoUpdate) -> dict[str, Any]:
+        updated = db.update_todo(todo_id, body.model_dump(exclude_none=True))
+        if not updated:
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return updated
+
+    @app.delete("/api/todos/{todo_id}", dependencies=[Depends(require_admin)])
+    def delete_todo(todo_id: int) -> dict[str, Any]:
+        if not db.delete_todo(todo_id):
+            raise HTTPException(status_code=404, detail="任务不存在")
+        return {"ok": True}
+
+    @app.get("/api/templates")
+    def list_templates() -> list[dict[str, Any]]:
+        return db.list_templates()
+
+    @app.post("/api/templates", dependencies=[Depends(require_admin)])
+    def create_template(body: TemplateCreate) -> dict[str, Any]:
+        return db.create_template(**body.model_dump())
+
+    @app.patch("/api/templates/{tpl_id}", dependencies=[Depends(require_admin)])
+    def update_template(tpl_id: int, body: TemplateUpdate) -> dict[str, Any]:
+        updated = db.update_template(tpl_id, body.model_dump(exclude_none=True))
+        if not updated:
+            raise HTTPException(status_code=404, detail="模板不存在")
+        return updated
+
+    @app.delete("/api/templates/{tpl_id}", dependencies=[Depends(require_admin)])
+    def delete_template(tpl_id: int) -> dict[str, Any]:
+        if not db.delete_template(tpl_id):
+            raise HTTPException(status_code=404, detail="模板不存在")
+        return {"ok": True}
+
+    @app.post("/api/templates/apply-today", dependencies=[Depends(require_admin)])
+    def apply_templates_today() -> dict[str, Any]:
+        added = db.apply_templates_today()
+        return {"ok": True, "added": added}
+
+    @app.get("/api/reminders")
+    def list_reminders(target_date: str | None = None) -> list[dict[str, Any]]:
+        return db.list_reminders(target_date=target_date)
+
+    @app.post("/api/reminders", dependencies=[Depends(require_admin)])
+    def create_reminder(body: ReminderCreate) -> dict[str, Any]:
+        return db.create_reminder(
+            message=body.message,
+            trigger_time=body.trigger_time,
+            target_date=body.target_date,
+        )
+
+    @app.delete("/api/reminders/{reminder_id}", dependencies=[Depends(require_admin)])
+    def delete_reminder(reminder_id: int) -> dict[str, Any]:
+        if not db.delete_reminder(reminder_id):
+            raise HTTPException(status_code=404, detail="提醒不存在")
+        return {"ok": True}
+
+    @app.get("/api/reminder-rules")
+    def list_reminder_rules() -> list[dict[str, Any]]:
+        return db.list_reminder_rules()
+
+    @app.post("/api/reminder-rules", dependencies=[Depends(require_admin)])
+    def create_reminder_rule(body: ReminderRuleCreate) -> dict[str, Any]:
+        return db.create_reminder_rule(**body.model_dump())
+
+    @app.delete("/api/reminder-rules/{rule_id}", dependencies=[Depends(require_admin)])
+    def delete_reminder_rule(rule_id: int) -> dict[str, Any]:
+        if not db.delete_reminder_rule(rule_id):
+            raise HTTPException(status_code=404, detail="定时规则不存在")
+        return {"ok": True}
+
+    return app
+
+
+app = create_app()

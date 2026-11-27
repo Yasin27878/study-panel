@@ -1,0 +1,17 @@
+services:
+  kindle-planner:
+    # 将 your_dockerhub_username 替换为你的 Docker Hub 用户名
+    image: your_dockerhub_username/kindle-planner:latest
+    container_name: kindle-planner
+    restart: unless-stopped
+    ports:
+      - "8686:8686"
+    environment:
+      - TZ=Asia/Shanghai
+      - PLANNER_DB=/data/planner.db
+      # 可选：设置家长管理网页口令（留空则局域网免密访问）
+      - ADMIN_PIN=
+      # 可选：Kindle 插件接口校验令牌（留空则局域网直接同步）
+      - DEVICE_TOKEN=
+    volumes:
+      - ./data:/data

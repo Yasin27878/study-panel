@@ -1,0 +1,20 @@
+services:
+  kindle-planner:
+    build:
+      context: .
+      args:
+        # 国内 NAS 建议保留清华镜像源以加快构建；若在海外可直接删除此行
+        PIP_INDEX_URL: https://pypi.tuna.tsinghua.edu.cn/simple
+    container_name: kindle-planner
+    restart: unless-stopped
+    ports:
+      - "8686:8686"
+    environment:
+      - TZ=Asia/Shanghai
+      - PLANNER_DB=/data/planner.db
+      # 可选：设置家长管理网页口令（留空则局域网免密访问）
+      - ADMIN_PIN=
+      # 可选：Kindle 插件接口校验令牌（留空则局域网直接同步）
+      - DEVICE_TOKEN=
+    volumes:
+      - ./data:/data

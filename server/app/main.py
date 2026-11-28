@@ -116,7 +116,7 @@ class PinLoginRequest(BaseModel):
 
 
 def create_app(db_path: str | Path | None = None) -> FastAPI:
-    app = FastAPI(title="Study Panel", version="0.1.2")
+    app = FastAPI(title="Study Panel", version="0.1.3")
     db = PlannerDB(db_path=db_path)
 
     def _admin_pin() -> str:

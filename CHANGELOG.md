@@ -4,6 +4,14 @@
 
 ---
 
+## [v0.1.3] - 2026-11-28
+
+### 构建与发布优化
+- 统一 Docker Hub 镜像标签规范：Git 标签使用 `v*`（如 `v0.1.3`），Docker Hub 仅发布标准无 `v` 语义化标签（`0.1.3`、`0.1` 与 `latest`）。
+- 修复根 [`README.md`](README.md) 同步至 Docker Hub Repository Overview 时的图片路径转换（自动替换为完整 GitHub Raw URL）。
+
+---
+
 ## [v0.1.2] - 2026-11-28
 
 ### 调整与优化

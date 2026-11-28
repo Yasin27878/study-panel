@@ -1,0 +1,21 @@
+services:
+  study-panel:
+    # 将 your_dockerhub_username 替换为你的 Docker Hub 用户名
+    image: your_dockerhub_username/study-panel:latest
+    container_name: study-panel
+    restart: unless-stopped
+    ports:
+      - "8686:8686"
+    environment:
+      - TZ=Asia/Shanghai
+      - PLANNER_DB=/data/planner.db
+      # 可选：设置家长管理网页口令（留空则局域网免密访问）
+      - ADMIN_PIN=
+      # 可选：阅读终端插件接口校验令牌（留空则局域网直接同步）
+      - DEVICE_TOKEN=
+      # 可选：课程表拍照 AI 识图接口（OpenAI 兼容格式，也可在网页端“课程表 -> 识图设置”填写）
+      - VISION_API_BASE=
+      - VISION_API_KEY=
+      - VISION_MODEL=
+    volumes:
+      - ./data:/data

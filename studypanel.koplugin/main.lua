@@ -1,7 +1,7 @@
 --[[--
-NAS Planner plugin for KOReader (Kindle Paperwhite 3).
+Study Panel plugin for KOReader (Kindle Paperwhite 3).
 Syncs timetable, daily todos, parent encouragement, reminders, and lockscreen PNG
-with a self-hosted NAS Docker service.
+with the self-hosted Study Panel backend service.
 --]]--
 
 local ConfirmBox = require("ui/widget/confirmbox")
@@ -23,25 +23,28 @@ local ltn12 = require("ltn12")
 local socket = require("socket")
 local socketutil = require("socketutil")
 local util = require("util")
+local SimpleUIBridge = require("simpleui_bridge")
 local _ = require("gettext")
 
-local NasPlanner = WidgetContainer:extend{
-    name = "nasplanner",
+local StudyPanel = WidgetContainer:extend{
+    name = "studypanel",
     is_doc_only = false,
-    settings_file = DataStorage:getSettingsDir() .. "/nasplanner.lua",
-    data_subdir = DataStorage:getDataDir() .. "/nasplanner",
+    settings_file = DataStorage:getSettingsDir() .. "/studypanel.lua",
+    legacy_settings_file = DataStorage:getSettingsDir() .. "/nasplanner.lua",
+    data_subdir = DataStorage:getDataDir() .. "/studypanel",
     lockscreen_filename = "lockscreen.png",
 
     -- Shared across FileManager <-> ReaderUI transitions
     last_global_sync_ts = 0,
     shown_reminder_ids = {},
+    active_instance = nil,
 }
 
 local DEFAULT_SETTINGS = {
     server_url = "",
     device_token = "",
     auto_sync = true,
-    rest_minutes = nil, -- nil = follow NAS server setting; 0 = off; >0 = custom minutes
+    rest_minutes = nil, -- nil = follow server setting; 0 = off; >0 = custom minutes
     cached_state = nil,
     pending_toggles = {},
     pending_acks = {},
@@ -56,23 +59,87 @@ local function normalizeUrl(raw)
     return trimmed
 end
 
-function NasPlanner:getLockscreenPath()
+-- KOReader's dump() emits invalid Lua syntax (e.g. `function: 0x...` for
+-- json.util.null) if non-primitive values survive JSON decoding, breaking
+-- LuaSettings:open() on the next restart. Strip everything except
+-- string/number/boolean/table before storing or flushing.
+local function sanitizeForDump(val, seen)
+    local t = type(val)
+    if t == "string" or t == "number" or t == "boolean" then
+        return val
+    end
+    if t ~= "table" then
+        return nil
+    end
+    seen = seen or {}
+    if seen[val] then
+        return nil
+    end
+    seen[val] = true
+    local out = {}
+    for k, v in pairs(val) do
+        local kt = type(k)
+        if kt == "string" or kt == "number" then
+            local cv = sanitizeForDump(v, seen)
+            if cv ~= nil then
+                out[k] = cv
+            end
+        end
+    end
+    return out
+end
+
+function StudyPanel:getLockscreenPath()
     return self.data_subdir .. "/" .. self.lockscreen_filename
 end
 
-function NasPlanner:ensureDataDir()
+function StudyPanel:ensureDataDir()
     if lfs.attributes(self.data_subdir, "mode") ~= "directory" then
         util.makePath(self.data_subdir)
     end
 end
 
-function NasPlanner:loadSettings()
-    if not NasPlanner.settings_obj then
-        NasPlanner.settings_obj = LuaSettings:open(self.settings_file)
+function StudyPanel:loadSettings()
+    if not StudyPanel.settings_obj then
+        StudyPanel.settings_obj = LuaSettings:open(self.settings_file)
     end
-    local saved = NasPlanner.settings_obj:readSetting("nasplanner")
+    local saved = StudyPanel.settings_obj:readSetting("studypanel")
+    if type(saved) ~= "table" then
+        saved = nil
+    end
+
+    -- Smooth migration from legacy nasplanner.lua if upgrading
+    local migrated = false
+    if not saved and lfs.attributes(self.legacy_settings_file, "mode") == "file" then
+        local legacy_obj = LuaSettings:open(self.legacy_settings_file)
+        local legacy_saved = legacy_obj and legacy_obj:readSetting("nasplanner")
+        if type(legacy_saved) == "table" then
+            saved = legacy_saved
+            migrated = true
+        end
+    end
     if type(saved) ~= "table" then
         saved = {}
+    end
+
+    -- Fallback recovery from G_reader_settings (new keys + legacy keys)
+    if G_reader_settings then
+        if (not saved.server_url or saved.server_url == "") then
+            local backup_url = G_reader_settings:readSetting("studypanel_server_url")
+                or G_reader_settings:readSetting("nasplanner_server_url")
+            if type(backup_url) == "string" and backup_url ~= "" then
+                saved.server_url = backup_url
+                migrated = true
+            end
+        end
+        if (not saved.device_token or saved.device_token == "") then
+            local backup_tok = G_reader_settings:readSetting("studypanel_device_token")
+                or G_reader_settings:readSetting("nasplanner_device_token")
+            if type(backup_tok) == "string" and backup_tok ~= "" then
+                saved.device_token = backup_tok
+                migrated = true
+            end
+        end
     end
     for k, v in pairs(DEFAULT_SETTINGS) do
         if saved[k] == nil then
@@ -83,36 +150,55 @@ function NasPlanner:loadSettings()
             end
         end
     end
-    self.settings = saved
-end
-
-function NasPlanner:saveSettings()
-    if NasPlanner.settings_obj then
-        NasPlanner.settings_obj:saveSetting("nasplanner", self.settings)
-        NasPlanner.settings_obj:flush()
+    self.settings = sanitizeForDump(saved) or {}
+    if migrated then
+        self:saveSettings()
     end
 end
 
-function NasPlanner:onDispatcherRegisterActions()
-    Dispatcher:registerAction("nasplanner_open_tasks", {
+function StudyPanel:saveSettings()
+    if not self.settings then return end
+    local settings_dir = DataStorage:getSettingsDir()
+    if lfs.attributes(settings_dir, "mode") ~= "directory" then
+        util.makePath(settings_dir)
+    end
+    if G_reader_settings then
+        G_reader_settings:saveSetting("studypanel_server_url", self.settings.server_url or "")
+        G_reader_settings:saveSetting("studypanel_device_token", self.settings.device_token or "")
+    end
+    if StudyPanel.settings_obj then
+        local clean = sanitizeForDump(self.settings) or {}
+        StudyPanel.settings_obj:saveSetting("studypanel", clean)
+        StudyPanel.settings_obj:flush()
+    end
+    local FM = package.loaded["apps/filemanager/filemanager"]
+    if FM and FM.instance and FM.instance.studypanel and FM.instance.studypanel ~= self then
+        FM.instance.studypanel.settings = sanitizeForDump(self.settings) or {}
+    end
+end
+
+function StudyPanel:onDispatcherRegisterActions()
+    Dispatcher:registerAction("studypanel_open_tasks", {
         category = "none",
-        event = "NasPlannerOpenTasks",
-        title = _("今日任务与课表：打开面板"),
+        event = "StudyPanelOpenTasks",
+        title = _("Study Panel：打开面板"),
         general = true,
     })
-    Dispatcher:registerAction("nasplanner_sync", {
+    Dispatcher:registerAction("studypanel_sync", {
         category = "none",
-        event = "NasPlannerSyncNow",
-        title = _("今日任务与课表：立即同步"),
+        event = "StudyPanelSyncNow",
+        title = _("Study Panel：立即同步"),
         general = true,
     })
 end
 
-function NasPlanner:init()
+function StudyPanel:init()
+    StudyPanel.active_instance = self
     self:ensureDataDir()
     self:loadSettings()
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
+    SimpleUIBridge.register(function() return StudyPanel.active_instance end)
 
     self.rest_timer_cb = function()
         self:onRestTimerExpired()
@@ -130,25 +216,32 @@ function NasPlanner:init()
     end
 end
 
-function NasPlanner:onCloseWidget()
+function StudyPanel:onCloseWidget()
     UIManager:unschedule(self.rest_timer_cb)
     UIManager:unschedule(self.silent_sync_cb)
     self.active_menu = nil
+    if StudyPanel.active_instance == self then
+        StudyPanel.active_instance = nil
+    end
 end
 
-function NasPlanner:onNasPlannerOpenTasks()
+function StudyPanel:onFlushSettings()
+    self:saveSettings()
+end
+
+function StudyPanel:onStudyPanelOpenTasks()
     self:openTaskMenu()
     return true
 end
 
-function NasPlanner:onNasPlannerSyncNow()
+function StudyPanel:onStudyPanelSyncNow()
     self:manualSync()
     return true
 end
 
 -- --- Networking Helpers ---
 
-function NasPlanner:buildHeaders(extra)
+function StudyPanel:buildHeaders(extra)
     local headers = {}
     if self.settings.device_token and self.settings.device_token ~= "" then
         headers["X-Device-Token"] = self.settings.device_token
@@ -161,9 +254,9 @@ function NasPlanner:buildHeaders(extra)
     return headers
 end
 
-function NasPlanner:httpJson(method, path, payload_tbl, block_timeout, total_timeout)
+function StudyPanel:httpJson(method, path, payload_tbl, block_timeout, total_timeout)
     if not self.settings.server_url or self.settings.server_url == "" then
-        return false, "未设置 NAS 地址"
+        return false, "未设置服务器地址"
     end
 
     local url = self.settings.server_url .. path
@@ -181,7 +274,7 @@ function NasPlanner:httpJson(method, path, payload_tbl, block_timeout, total_tim
     end
 
     socketutil:set_timeout(block_timeout or 3, total_timeout or 6)
-    local _, code, resp_headers, status = socket.skip(1, http.request{
+    local code, resp_headers, status = socket.skip(1, http.request{
         url = url,
         method = method,
         headers = headers,
@@ -202,12 +295,12 @@ function NasPlanner:httpJson(method, path, payload_tbl, block_timeout, total_tim
     if not ok or type(decoded) ~= "table" then
         return false, "JSON 解析失败"
     end
-    return true, decoded
+    return true, sanitizeForDump(decoded)
 end
 
-function NasPlanner:downloadLockscreen(block_timeout, total_timeout)
+function StudyPanel:downloadLockscreen(block_timeout, total_timeout)
     if not self.settings.server_url or self.settings.server_url == "" then
-        return false, "未设置 NAS 地址"
+        return false, "未设置服务器地址"
     end
     self:ensureDataDir()
 
@@ -219,7 +312,7 @@ function NasPlanner:downloadLockscreen(block_timeout, total_timeout)
     end
 
     socketutil:set_timeout(block_timeout or 4, total_timeout or 10)
-    local _, code, resp_headers, status = socket.skip(1, http.request{
+    local code, resp_headers, status = socket.skip(1, http.request{
         url = self.settings.server_url .. "/api/lockscreen.png",
         method = "GET",
         headers = self:buildHeaders(),
@@ -250,10 +343,10 @@ function NasPlanner:downloadLockscreen(block_timeout, total_timeout)
     return true, final_path
 end
 
-function NasPlanner:flushOfflineQueues()
+function StudyPanel:flushOfflineQueues()
     if #self.settings.pending_toggles > 0 then
         local remaining = {}
-        for _, op in ipairs(self.settings.pending_toggles) do
+        for _i, op in ipairs(self.settings.pending_toggles) do
             local ok = self:httpJson("POST", "/api/todos/" .. tostring(op.id) .. "/toggle", { done = op.done }, 2, 4)
             if not ok then
                 table.insert(remaining, op)
@@ -265,7 +358,7 @@ function NasPlanner:flushOfflineQueues()
 
     if #self.settings.pending_acks > 0 then
         local remaining_acks = {}
-        for _, rem_id in ipairs(self.settings.pending_acks) do
+        for _i, rem_id in ipairs(self.settings.pending_acks) do
             local ok = self:httpJson("POST", "/api/reminders/" .. tostring(rem_id) .. "/ack", nil, 2, 4)
             if not ok then
                 table.insert(remaining_acks, rem_id)
@@ -276,11 +369,11 @@ function NasPlanner:flushOfflineQueues()
     end
 end
 
-function NasPlanner:syncAll(interactive, refresh_lockscreen)
+function StudyPanel:syncAll(interactive, refresh_lockscreen)
     if not self.settings.server_url or self.settings.server_url == "" then
         if interactive then
             UIManager:show(InfoMessage:new{
-                text = _("请先在「设置 -> 设置 NAS 地址」中填写你的 NAS IP 与端口（例如 http://192.168.1.10:8686）。"),
+                text = _("请先在「设置 -> 服务器地址」中填写 Study Panel 服务地址（例如 http://192.168.1.10:8686）。"),
             })
         end
         return false
@@ -289,10 +382,10 @@ function NasPlanner:syncAll(interactive, refresh_lockscreen)
     self:flushOfflineQueues()
     local ok, data_or_err = self:httpJson("GET", "/api/state", nil, 3, 6)
     if not ok then
-        logger.warn("NasPlanner: sync failed:", data_or_err)
+        logger.warn("StudyPanel: sync failed:", data_or_err)
         if interactive then
             UIManager:show(InfoMessage:new{
-                text = _("同步 NAS 失败：") .. tostring(data_or_err),
+                text = _("同步失败：") .. tostring(data_or_err),
                 timeout = 4,
             })
         end
@@ -301,13 +394,13 @@ function NasPlanner:syncAll(interactive, refresh_lockscreen)
 
     self.settings.cached_state = data_or_err
     self:saveSettings()
-    NasPlanner.last_global_sync_ts = os.time()
+    StudyPanel.last_global_sync_ts = os.time()
 
     if refresh_lockscreen ~= false then
         self:downloadLockscreen(4, 8)
     end
 
-    -- Refresh eye-rest timer if NAS config changed
+    -- Refresh eye-rest timer if server config changed
     if self.ui.document and self.settings.rest_minutes == nil then
         self:scheduleRestTimer()
     end
@@ -317,10 +410,11 @@ function NasPlanner:syncAll(interactive, refresh_lockscreen)
     if self.active_menu then
         self:refreshTaskMenu(self.active_menu)
     end
+    SimpleUIBridge.refresh()
     return true
 end
 
-function NasPlanner:silentSync(force)
+function StudyPanel:silentSync(force)
     if not self.settings.auto_sync or self.settings.server_url == "" then
         return
     end
@@ -328,19 +422,19 @@ function NasPlanner:silentSync(force)
         return
     end
     local now = os.time()
-    if not force and (now - NasPlanner.last_global_sync_ts) < 20 then
+    if not force and (now - StudyPanel.last_global_sync_ts) < 20 then
         return
     end
     self:syncAll(false, true)
 end
 
-function NasPlanner:manualSync()
+function StudyPanel:manualSync()
     if self.settings.server_url == "" then
         self:promptServerUrl()
         return
     end
     NetworkMgr:runWhenConnected(function()
-        local wait_msg = InfoMessage:new{ text = _("正在同步 NAS 计划与锁屏看板…") }
+        local wait_msg = InfoMessage:new{ text = _("正在同步 Study Panel 数据与锁屏…") }
         UIManager:show(wait_msg)
         UIManager:forceRePaint()
         local ok = self:syncAll(true, true)
@@ -357,7 +451,7 @@ end
 
 -- --- Reminders & Eye-Rest Timer ---
 
-function NasPlanner:ackReminder(rem_id)
+function StudyPanel:ackReminder(rem_id)
     if NetworkMgr:isConnected() then
         local ok = self:httpJson("POST", "/api/reminders/" .. tostring(rem_id) .. "/ack", nil, 2, 4)
         if ok then return end
@@ -366,18 +460,18 @@ function NasPlanner:ackReminder(rem_id)
     self:saveSettings()
 end
 
-function NasPlanner:processPendingReminders(reminders)
+function StudyPanel:processPendingReminders(reminders)
     if type(reminders) ~= "table" or #reminders == 0 then
         return
     end
-    for _, rem in ipairs(reminders) do
+    for _i, rem in ipairs(reminders) do
         local rid = rem.id
-        if rid and not NasPlanner.shown_reminder_ids[rid] then
-            NasPlanner.shown_reminder_ids[rid] = true
+        if rid and not StudyPanel.shown_reminder_ids[rid] then
+            StudyPanel.shown_reminder_ids[rid] = true
             local prefix = (rem.trigger_time and rem.trigger_time ~= "") and ("[" .. rem.trigger_time .. "] ") or ""
             local box
             box = ConfirmBox:new{
-                text = "★ 爸爸妈妈提醒你：\n\n" .. prefix .. tostring(rem.message or ""),
+                text = "\u{f0f3} 爸爸妈妈提醒你：\n\n" .. prefix .. tostring(rem.message or ""),
                 ok_text = _("我知道了"),
                 cancel_text = _("看看任务"),
                 dismissable = false,
@@ -395,7 +489,7 @@ function NasPlanner:processPendingReminders(reminders)
     end
 end
 
-function NasPlanner:getEffectiveRestMinutes()
+function StudyPanel:getEffectiveRestMinutes()
     if self.settings.rest_minutes ~= nil then
         return tonumber(self.settings.rest_minutes) or 0
     end
@@ -406,7 +500,7 @@ function NasPlanner:getEffectiveRestMinutes()
     return 30
 end
 
-function NasPlanner:scheduleRestTimer()
+function StudyPanel:scheduleRestTimer()
     UIManager:unschedule(self.rest_timer_cb)
     local mins = self:getEffectiveRestMinutes()
     if mins > 0 and self.ui.document then
@@ -414,7 +508,7 @@ function NasPlanner:scheduleRestTimer()
     end
 end
 
-function NasPlanner:onRestTimerExpired()
+function StudyPanel:onRestTimerExpired()
     if not self.ui.document then return end
     local mins = self:getEffectiveRestMinutes()
     if mins <= 0 then return end
@@ -435,7 +529,7 @@ function NasPlanner:onRestTimerExpired()
     UIManager:show(box)
 end
 
-function NasPlanner:onResume()
+function StudyPanel:onResume()
     if self.ui.document then
         self:scheduleRestTimer()
     end
@@ -445,19 +539,19 @@ function NasPlanner:onResume()
     end
 end
 
-function NasPlanner:onSuspend()
+function StudyPanel:onSuspend()
     UIManager:unschedule(self.rest_timer_cb)
     if self.settings.auto_sync and self.settings.server_url ~= "" and NetworkMgr:isConnected() then
         local now = os.time()
-        if (now - NasPlanner.last_global_sync_ts) > 60 then
+        if (now - StudyPanel.last_global_sync_ts) > 60 then
             self:flushOfflineQueues()
             self:downloadLockscreen(2, 4)
-            NasPlanner.last_global_sync_ts = now
+            StudyPanel.last_global_sync_ts = now
         end
     end
 end
 
-function NasPlanner:onNetworkConnected()
+function StudyPanel:onNetworkConnected()
     if self.settings.auto_sync and self.settings.server_url ~= "" then
         UIManager:unschedule(self.silent_sync_cb)
         UIManager:scheduleIn(1, self.silent_sync_cb)
@@ -466,9 +560,9 @@ end
 
 -- --- Interactive UI: Task Menu & Timetable Viewer ---
 
-function NasPlanner:buildSummaryText(state)
+function StudyPanel:buildSummaryText(state)
     if not state then
-        return "还没有同步过数据，请先连上家庭 Wi-Fi 点击「立即同步」。"
+        return "还没有同步过数据，请先连上 Wi-Fi 点击「立即同步」。"
     end
     local lines = {}
     local settings = state.settings or {}
@@ -477,16 +571,16 @@ function NasPlanner:buildSummaryText(state)
     table.insert(lines, string.format("%s  %s   |   %s 今日进度：%d / %d (%d%%)",
         state.date or "", state.weekday_cn or "", child, stats.done or 0, stats.total or 0, stats.percent or 0))
     table.insert(lines, "")
-    table.insert(lines, "★ " .. (settings.parent_title or "爸爸妈妈的话") .. "：")
+    table.insert(lines, "\u{f075} " .. (settings.parent_title or "爸爸妈妈的话") .. "：")
     table.insert(lines, settings.encouragement or "加油！")
     table.insert(lines, "")
 
     local function appendCourses(header, list)
-        table.insert(lines, "📅 " .. header .. "：")
+        table.insert(lines, "\u{f073} " .. header .. "：")
         if not list or #list == 0 then
             table.insert(lines, "  （暂无安排课程）")
         else
-            for _, c in ipairs(list) do
+            for _i, c in ipairs(list) do
                 local note = (c.note and c.note ~= "") and ("  [带: " .. c.note .. "]") or ""
                 table.insert(lines, string.format("  %s  %s%s", c.period_label or "", c.subject or "", note))
             end
@@ -497,12 +591,12 @@ function NasPlanner:buildSummaryText(state)
     appendCourses("今日课程表 (" .. (state.weekday_cn or "") .. ")", state.today_timetable)
     appendCourses("明日课程预览 (" .. (state.tomorrow_weekday_cn or "") .. ")", state.tomorrow_timetable)
 
-    table.insert(lines, "✅ 今日任务：")
+    table.insert(lines, "\u{f046} 今日任务：")
     if not state.todos or #state.todos == 0 then
         table.insert(lines, "  （今天还没有任务）")
     else
-        for _, t in ipairs(state.todos) do
-            local box = t.done and "[✓]" or "[ ]"
+        for _i, t in ipairs(state.todos) do
+            local box = t.done and "\u{f046}" or "\u{f096}"
             local tm = (t.time_hint and t.time_hint ~= "") and (" (" .. t.time_hint .. ")") or ""
             table.insert(lines, string.format("  %s %s%s", box, t.title or "", tm))
         end
@@ -511,7 +605,7 @@ function NasPlanner:buildSummaryText(state)
     return table.concat(lines, "\n")
 end
 
-function NasPlanner:showTimetableViewer()
+function StudyPanel:showTimetableViewer()
     local state = self.settings.cached_state
     local tv = TextViewer:new{
         title = _("课程表与家长鼓励语"),
@@ -520,7 +614,7 @@ function NasPlanner:showTimetableViewer()
     UIManager:show(tv)
 end
 
-function NasPlanner:toggleTodoItem(todo, menu_self)
+function StudyPanel:toggleTodoItem(todo, menu_self)
     local new_done = not todo.done
     todo.done = new_done
 
@@ -528,7 +622,7 @@ function NasPlanner:toggleTodoItem(todo, menu_self)
     local state = self.settings.cached_state
     if state and state.todos then
         local done_cnt = 0
-        for _, t in ipairs(state.todos) do
+        for _i, t in ipairs(state.todos) do
             if t.done then done_cnt = done_cnt + 1 end
         end
         state.stats = {
@@ -551,7 +645,7 @@ function NasPlanner:toggleTodoItem(todo, menu_self)
     if not synced then
         -- Coalesce pending toggle for same id
         local updated_existing = false
-        for _, op in ipairs(self.settings.pending_toggles) do
+        for _i, op in ipairs(self.settings.pending_toggles) do
             if op.id == todo.id then
                 op.done = new_done
                 updated_existing = true
@@ -567,23 +661,24 @@ function NasPlanner:toggleTodoItem(todo, menu_self)
     if menu_self then
         self:refreshTaskMenu(menu_self)
     end
+    SimpleUIBridge.refresh()
 end
 
-function NasPlanner:buildTaskMenuItems()
+function StudyPanel:buildTaskMenuItems()
     local state = self.settings.cached_state
     local items = {}
 
     if not state then
         table.insert(items, {
-            text = _("尚未拉取今日数据，点此立即同步 NAS"),
+            text = _("尚未同步今日数据，点此立即同步"),
             bold = true,
             action_type = "sync",
         })
         table.insert(items, {
-            text = _("设置 NAS 地址"),
+            text = _("设置服务器地址"),
             action_type = "config_url",
         })
-        return items, _("今日任务与课表"), _("未连接同步")
+        return items, _("Study Panel"), _("未连接同步")
     end
 
     local settings = state.settings or {}
@@ -592,19 +687,19 @@ function NasPlanner:buildTaskMenuItems()
     local subtitle = string.format("%s %s · %s", state.date or "", state.weekday_cn or "", settings.child_name or "")
 
     table.insert(items, {
-        text = "💬 " .. (settings.encouragement or "加油！"),
+        text = "\u{f075} " .. (settings.encouragement or "加油！"),
         mandatory = "查看全部",
         action_type = "viewer",
     })
 
     local tt_list = state.active_timetable or {}
     local subjects = {}
-    for _, c in ipairs(tt_list) do
+    for _i, c in ipairs(tt_list) do
         table.insert(subjects, c.subject or "")
     end
     local tt_summary = #subjects > 0 and table.concat(subjects, " ") or "今日无课程"
     table.insert(items, {
-        text = "📅 " .. (state.active_timetable_title or "课程表") .. "：" .. tt_summary,
+        text = "\u{f073} " .. (state.active_timetable_title or "课程表") .. "：" .. tt_summary,
         mandatory = "详情",
         action_type = "viewer",
     })
@@ -616,8 +711,8 @@ function NasPlanner:buildTaskMenuItems()
             action_type = "noop",
         })
     else
-        for _, todo in ipairs(state.todos) do
-            local prefix = todo.done and "[✓] " or "[ ] "
+        for _i, todo in ipairs(state.todos) do
+            local prefix = todo.done and "\u{f046} " or "\u{f096} "
             local right = (todo.time_hint and todo.time_hint ~= "") and todo.time_hint or (todo.category or "")
             table.insert(items, {
                 text = prefix .. (todo.title or ""),
@@ -632,8 +727,8 @@ function NasPlanner:buildTaskMenuItems()
 
     local pending_cnt = #self.settings.pending_toggles
     local sync_label = pending_cnt > 0
-        and string.format("🔄 同步 NAS 并上传离线打卡 (%d)", pending_cnt)
-        or "🔄 立即同步 NAS 并更新锁屏"
+        and string.format("\u{f021} 同步数据并上传离线打卡 (%d)", pending_cnt)
+        or "\u{f021} 立即同步并更新锁屏"
     table.insert(items, {
         text = sync_label,
         action_type = "sync",
@@ -642,14 +737,14 @@ function NasPlanner:buildTaskMenuItems()
     return items, title, subtitle
 end
 
-function NasPlanner:refreshTaskMenu(menu_self)
+function StudyPanel:refreshTaskMenu(menu_self)
     local items, title, subtitle = self:buildTaskMenuItems()
     menu_self:switchItemTable(title, items, -1, nil, subtitle)
 end
 
-function NasPlanner:openTaskMenu()
+function StudyPanel:openTaskMenu()
     if NetworkMgr:isConnected() and self.settings.auto_sync and self.settings.server_url ~= "" then
-        if (os.time() - NasPlanner.last_global_sync_ts) > 10 then
+        if (os.time() - StudyPanel.last_global_sync_ts) > 10 then
             self:syncAll(false, true)
         end
     end
@@ -690,7 +785,7 @@ end
 
 -- --- Settings & Configuration ---
 
-function NasPlanner:applyAsScreensaver()
+function StudyPanel:applyAsScreensaver()
     self:ensureDataDir()
     local target = self:getLockscreenPath()
     if lfs.attributes(target, "mode") ~= "file" and NetworkMgr:isConnected() and self.settings.server_url ~= "" then
@@ -699,21 +794,22 @@ function NasPlanner:applyAsScreensaver()
     G_reader_settings:saveSetting("screensaver_type", "document_cover")
     G_reader_settings:saveSetting("screensaver_document_cover", target)
     G_reader_settings:saveSetting("screensaver_stretch_images", false)
+    G_reader_settings:saveSetting("screensaver_show_message", false)
     G_reader_settings:saveSetting("screensaver_hide_fallback_msg", true)
 
     local msg = lfs.attributes(target, "mode") == "file"
         and _("已设为 KOReader 休眠锁屏壁纸！以后合盖或按电源键休眠就会显示今日课程与任务。")
-        or _("已绑定 KOReader 锁屏壁纸路径！请再点一次「立即同步 NAS」把锁屏图拉到本地即可。")
+        or _("已绑定 KOReader 锁屏壁纸路径！请再点一次「立即同步并更新锁屏」把锁屏图拉到本地即可。")
     UIManager:show(InfoMessage:new{ text = msg, timeout = 4 })
 end
 
-function NasPlanner:promptServerUrl()
+function StudyPanel:promptServerUrl()
     local dialog
     dialog = InputDialog:new{
-        title = _("设置 NAS 任务服务地址"),
+        title = _("设置服务器地址"),
         input = self.settings.server_url ~= "" and self.settings.server_url or "http://192.168.1.10:8686",
-        input_hint = "http://你的NAS局域网IP:8686",
-        description = _("填写家庭 NAS 上 Docker 运行的端口地址（不加末尾斜杠）。"),
+        input_hint = "http://你的服务器IP:8686",
+        description = _("填写 Study Panel 服务的访问地址（如 http://192.168.1.10:8686，不加末尾斜杠）。"),
         buttons = {
             {
                 {
@@ -727,6 +823,7 @@ function NasPlanner:promptServerUrl()
                     callback = function()
                         self.settings.server_url = normalizeUrl(dialog:getInputText())
                         self:saveSettings()
+                        if G_reader_settings then G_reader_settings:flush() end
                         UIManager:close(dialog)
                         if self.settings.server_url ~= "" then
                             self:manualSync()
@@ -740,12 +837,12 @@ function NasPlanner:promptServerUrl()
     dialog:onShowKeyboard()
 end
 
-function NasPlanner:promptDeviceToken()
+function StudyPanel:promptDeviceToken()
     local dialog
     dialog = InputDialog:new{
         title = _("设备访问令牌 (可选)"),
         input = self.settings.device_token or "",
-        input_hint = _("如果 Docker 没设 DEVICE_TOKEN 请留空"),
+        input_hint = _("如果服务端未设置 DEVICE_TOKEN 请留空"),
         buttons = {
             {
                 {
@@ -759,6 +856,7 @@ function NasPlanner:promptDeviceToken()
                     callback = function()
                         self.settings.device_token = dialog:getInputText():gsub("^%s+", ""):gsub("%s+$", "")
                         self:saveSettings()
+                        if G_reader_settings then G_reader_settings:flush() end
                         UIManager:close(dialog)
                     end,
                 },
@@ -769,9 +867,9 @@ function NasPlanner:promptDeviceToken()
     dialog:onShowKeyboard()
 end
 
-function NasPlanner:addToMainMenu(menu_items)
-    menu_items.nasplanner = {
-        text = _("今日任务与课表"),
+function StudyPanel:addToMainMenu(menu_items)
+    menu_items.studypanel = {
+        text = _("Study Panel"),
         sorting_hint = "tools",
         sub_item_table = {
             {
@@ -793,7 +891,7 @@ function NasPlanner:addToMainMenu(menu_items)
                 end,
             },
             {
-                text = _("立即同步 NAS 并更新锁屏"),
+                text = _("立即同步并更新锁屏"),
                 callback = function()
                     self:manualSync()
                 end,
@@ -812,7 +910,7 @@ function NasPlanner:addToMainMenu(menu_items)
                     {
                         text_func = function()
                             local url = self.settings.server_url ~= "" and self.settings.server_url or "未设置"
-                            return "NAS 地址 (" .. url .. ")"
+                            return "服务器地址 (" .. url .. ")"
                         end,
                         keep_menu_open = true,
                         callback = function()
@@ -843,7 +941,7 @@ function NasPlanner:addToMainMenu(menu_items)
                         end,
                         sub_item_table = {
                             {
-                                text = _("跟随 NAS 家长设置"),
+                                text = _("跟随服务端设置"),
                                 checked_func = function() return self.settings.rest_minutes == nil end,
                                 radio = true,
                                 callback = function()
@@ -900,4 +998,4 @@ function NasPlanner:addToMainMenu(menu_items)
     }
 end
 
-return NasPlanner
+return StudyPanel

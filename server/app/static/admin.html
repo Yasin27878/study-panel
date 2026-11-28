@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
-  <title>Kindle 每日计划看板 · 家长端</title>
+  <title>Study Panel · 家长管理面板</title>
   <style>
     :root {
       --bg: #f5f3ee;
@@ -234,11 +234,12 @@
   <header>
     <div class="header-inner">
       <div class="brand">
-        <span>Kindle 每日计划看板</span>
+        <span>Study Panel · 学习面板</span>
         <span class="sub-badge" id="hdrDate">加载中...</span>
       </div>
       <div class="row">
         <span class="sub-badge" id="hdrStats">0/0</span>
+        <a href="/" target="_blank" class="btn btn-ghost btn-sm" style="text-decoration:none; background:#fff; color:#1f252b;">查看前台主页</a>
         <button class="btn btn-ghost btn-sm" onclick="refreshAll()">刷新</button>
       </div>
     </div>
@@ -348,6 +349,69 @@
     <section class="panel" id="tab-timetable">
       <div class="card">
         <div class="card-head">
+          <h2 class="card-title">拍照 / 批量导入整周课表</h2>
+          <span class="tag" id="visionStatusTag">文本导入就绪</span>
+        </div>
+        <p class="muted" style="margin:0 0 10px;">
+          推荐流程：<strong>拍照/选图 AI 识别 → 核对微调预览 → 一键写入整周</strong>；若暂未配识图 Key，也可直接粘贴微信/表格文本或用手机 AI 识图后粘贴结果。
+        </p>
+
+        <div class="row" style="margin-bottom:10px;">
+          <input type="file" id="ttPhotoInput" accept="image/*" style="display:none" onchange="handleTimetablePhoto(this)" />
+          <button class="btn btn-primary" id="btnParsePhoto" onclick="document.getElementById('ttPhotoInput').click()">拍照 / 选图识别</button>
+          <button class="btn btn-ghost" onclick="copyVisionPrompt()">复制手机识图提示词</button>
+          <span class="muted" id="photoParseHint"></span>
+        </div>
+
+        <details style="margin-bottom:12px; background:#faf8f3; border:1px solid var(--border); border-radius:10px; padding:10px 12px;">
+          <summary style="cursor:pointer; font-weight:600; font-size:13px;">AI 识图接口设置（支持通义千问 / 硅基流动 / OpenAI / 本地 Ollama）</summary>
+          <div style="margin-top:10px;">
+            <div class="row" style="margin-bottom:8px;">
+              <span class="muted">快捷填入：</span>
+              <button class="btn btn-ghost btn-sm" onclick="fillVisionPreset('https://dashscope.aliyuncs.com/compatible-mode/v1', 'qwen-vl-max')">通义千问 VL</button>
+              <button class="btn btn-ghost btn-sm" onclick="fillVisionPreset('https://api.siliconflow.cn/v1', 'Qwen/Qwen2.5-VL-72B-Instruct')">硅基流动</button>
+              <button class="btn btn-ghost btn-sm" onclick="fillVisionPreset('https://api.openai.com/v1', 'gpt-4o-mini')">OpenAI</button>
+              <button class="btn btn-ghost btn-sm" onclick="fillVisionPreset('http://127.0.0.1:11434/v1', 'qwen2.5vl')">本地 Ollama</button>
+            </div>
+            <div class="row" style="margin-bottom:8px;">
+              <div class="grow">
+                <label class="muted">API Base URL（OpenAI 兼容）</label>
+                <input type="text" id="visionApiBase" placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1" />
+              </div>
+              <div class="grow">
+                <label class="muted">视觉模型名称</label>
+                <input type="text" id="visionModel" placeholder="qwen-vl-max / gpt-4o-mini" />
+              </div>
+            </div>
+            <div class="row">
+              <div class="grow">
+                <label class="muted">API Key（本地 Ollama 可留空；已保存时不改请留空）</label>
+                <input type="password" id="visionApiKey" placeholder="sk-..." />
+              </div>
+              <button class="btn btn-primary btn-sm" style="margin-top:18px;" onclick="saveVisionConfig()">保存识图配置</button>
+            </div>
+          </div>
+        </details>
+
+        <textarea id="ttBatchText" rows="3" placeholder="免 Key 备选：直接粘贴课程文本或表格（例如：周一：语文、数学、英语、体育(穿运动鞋)），或粘贴手机 AI 识图返回的 JSON"></textarea>
+        <div class="row" style="margin-top:8px;">
+          <button class="btn btn-ghost btn-sm" onclick="parseTimetableBatchText()">智能解析文本到预览</button>
+        </div>
+
+        <div id="ttImportPreviewWrap" style="display:none; margin-top:14px; padding-top:12px; border-top:1px solid var(--border);">
+          <div class="card-head">
+            <h3 class="card-title" style="font-size:15px;">识别结果预览与校对（确认后才会覆盖对应星期）</h3>
+            <div class="row">
+              <button class="btn btn-ghost btn-sm" onclick="clearImportPreview()">取消</button>
+              <button class="btn btn-warm btn-sm" onclick="commitImportPreview()">确认导入到整周课表</button>
+            </div>
+          </div>
+          <div id="ttImportPreviewList"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-head">
           <h2 class="card-title">每周课程表管理</h2>
           <button class="btn btn-primary btn-sm" onclick="saveCurrentTimetable()">保存当天课表</button>
         </div>
@@ -385,14 +449,14 @@
     <section class="panel" id="tab-preview">
       <div class="card">
         <div class="card-head">
-          <h2 class="card-title">向 Kindle 发送弹窗提醒</h2>
+          <h2 class="card-title">向学习终端发送弹窗提醒</h2>
         </div>
         <div class="row" style="margin-bottom:10px;">
           <div class="grow"><input type="text" id="remMsg" placeholder="输入提醒内容，例如：19:30 到点练琴啦~" /></div>
           <input type="text" id="remTime" placeholder="时间如 19:30（留空立即）" style="width:170px;" />
           <button class="btn btn-warm" onclick="sendReminder()">发送提醒</button>
         </div>
-        <p class="muted" style="margin:0 0 8px;">说明：Kindle 在看书联网同步或唤醒时会自动弹出未确认的提醒；若无 Wi-Fi 会在下次连网时弹出。</p>
+        <p class="muted" style="margin:0 0 8px;">说明：阅读器在联网同步或唤醒时会自动弹出未确认的提醒；若无 Wi-Fi 会在下次连网时弹出。</p>
         <div class="list" id="reminderList"></div>
       </div>
 
@@ -424,11 +488,11 @@
 
       <div class="card">
         <div class="card-head">
-          <h2 class="card-title">Kindle PW3 实时锁屏预览 (1072×1448)</h2>
+          <h2 class="card-title">锁屏看板实时预览 (1072×1448)</h2>
           <button class="btn btn-primary btn-sm" onclick="reloadLockscreen()">刷新预览</button>
         </div>
         <div class="preview-box">
-          <img id="lockscreenPreview" class="preview-img" src="/api/lockscreen.png" alt="Kindle 锁屏预览" />
+          <img id="lockscreenPreview" class="preview-img" src="/api/lockscreen.png" alt="锁屏看板预览" />
         </div>
       </div>
     </section>
@@ -441,7 +505,8 @@
     let stateData = null;
     let allTimetable = [];
     let selectedWeekday = 1;
-    let adminPin = localStorage.getItem("kindle_planner_pin") || "";
+    let importPreviewData = null;
+    let adminPin = localStorage.getItem("study_panel_pin") || localStorage.getItem("kindle_planner_pin") || "";
 
     function showToast(msg) {
       const el = document.getElementById("toast");
@@ -472,7 +537,7 @@
       try {
         await api("/api/admin/login", { method: "POST", body: JSON.stringify({ pin }) });
         adminPin = pin;
-        localStorage.setItem("kindle_planner_pin", pin);
+        localStorage.setItem("study_panel_pin", pin);
         document.getElementById("pinBanner").style.display = "none";
         showToast("口令验证成功");
         refreshAll();
@@ -759,6 +824,197 @@
       } catch (e) { showToast(e.message); }
     }
 
+    async function loadVisionConfig() {
+      try {
+        const cfg = await api("/api/vision/config");
+        document.getElementById("visionApiBase").value = cfg.api_base || "";
+        document.getElementById("visionModel").value = cfg.model || "";
+        document.getElementById("visionApiKey").placeholder = cfg.has_key
+          ? `已保存 (${cfg.key_preview})，不修改请留空`
+          : "sk-...";
+        document.getElementById("visionStatusTag").textContent = (cfg.api_base && cfg.model)
+          ? `AI 识图就绪 (${cfg.model})`
+          : "未设 API Key · 可粘贴文本";
+      } catch (_) {}
+    }
+
+    function fillVisionPreset(base, model) {
+      document.getElementById("visionApiBase").value = base;
+      document.getElementById("visionModel").value = model;
+    }
+
+    async function saveVisionConfig() {
+      const api_base = document.getElementById("visionApiBase").value.trim();
+      const model = document.getElementById("visionModel").value.trim();
+      const api_key = document.getElementById("visionApiKey").value.trim();
+      try {
+        await api("/api/vision/config", {
+          method: "PUT",
+          body: JSON.stringify({ api_base, model, api_key: api_key || null }),
+        });
+        document.getElementById("visionApiKey").value = "";
+        showToast("识图接口配置已保存");
+        await loadVisionConfig();
+      } catch (e) { showToast(e.message); }
+    }
+
+    function compressImageToDataUrl(file, maxSide = 1600, quality = 0.86) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error("读取图片失败"));
+        reader.onload = () => {
+          const img = new Image();
+          img.onerror = () => reject(new Error("图片解码失败"));
+          img.onload = () => {
+            let w = img.width, h = img.height;
+            if (Math.max(w, h) > maxSide) {
+              const ratio = maxSide / Math.max(w, h);
+              w = Math.round(w * ratio);
+              h = Math.round(h * ratio);
+            }
+            const canvas = document.createElement("canvas");
+            canvas.width = w;
+            canvas.height = h;
+            const ctx = canvas.getContext("2d");
+            ctx.drawImage(img, 0, 0, w, h);
+            resolve(canvas.toDataURL("image/jpeg", quality));
+          };
+          img.src = reader.result;
+        };
+        reader.readAsDataURL(file);
+      });
+    }
+
+    async function handleTimetablePhoto(inputEl) {
+      const file = inputEl.files && inputEl.files[0];
+      if (!file) return;
+      const hint = document.getElementById("photoParseHint");
+      const btn = document.getElementById("btnParsePhoto");
+      btn.disabled = true;
+      hint.textContent = "正在压缩图片并调用 AI 识别课程表，请稍候…";
+      try {
+        const dataUrl = await compressImageToDataUrl(file);
+        const res = await api("/api/timetable/parse-image", {
+          method: "POST",
+          body: JSON.stringify({ image_data_url: dataUrl }),
+        });
+        showImportPreview(res.weekdays);
+        hint.textContent = "识别完成！请在下方预览核对后点「确认导入到整周课表」";
+      } catch (e) {
+        hint.textContent = "";
+        showToast(e.message);
+      } finally {
+        btn.disabled = false;
+        inputEl.value = "";
+      }
+    }
+
+    async function parseTimetableBatchText() {
+      const text = document.getElementById("ttBatchText").value.trim();
+      if (!text) return showToast("请先粘贴课程表文本、表格或 JSON");
+      try {
+        const res = await api("/api/timetable/parse-text", {
+          method: "POST",
+          body: JSON.stringify({ text }),
+        });
+        showImportPreview(res.weekdays);
+        showToast("解析成功，请核对下方整周预览");
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function copyVisionPrompt() {
+      const prompt = '请把这张课程表图片按星期一到星期日识别成如下 JSON（只输出 JSON）：\n{"weekdays":{"1":[{"period_label":"第1节","subject":"语文","note":""}],"2":[]}}\n注意："1"~"7"代表周一~周日，如有需带物品写进 note，无课省略。';
+      try {
+        await navigator.clipboard.writeText(prompt);
+        showToast("已复制提示词！发给豆包/Kimi/ChatGPT 识图后把结果贴回来即可");
+      } catch (_) {
+        document.getElementById("ttBatchText").value = prompt;
+        showToast("已填入上方输入框，请手动全选复制");
+      }
+    }
+
+    function showImportPreview(weekdaysObj) {
+      importPreviewData = weekdaysObj || {};
+      const wrap = document.getElementById("ttImportPreviewWrap");
+      const container = document.getElementById("ttImportPreviewList");
+      const days = Object.keys(importPreviewData).map(Number).filter(d => d >= 1 && d <= 7).sort((a, b) => a - b);
+      if (!days.length) {
+        wrap.style.display = "none";
+        return showToast("未提取到有效星期课程");
+      }
+      wrap.style.display = "block";
+      container.innerHTML = days.map(day => {
+        const items = importPreviewData[String(day)] || [];
+        const rowsHtml = items.map((item, idx) => `
+          <div class="row preview-tt-row" data-day="${day}" style="margin-bottom:6px;">
+            <input type="text" class="pv-label" value="${esc(item.period_label || ("第" + (idx + 1) + "节"))}" style="width:90px;" />
+            <div class="grow"><input type="text" class="pv-subject" value="${esc(item.subject)}" placeholder="科目" /></div>
+            <div class="grow"><input type="text" class="pv-note" value="${esc(item.note || "")}" placeholder="备注（可选）" /></div>
+            <button class="btn btn-danger btn-sm" onclick="this.parentElement.remove()">删</button>
+          </div>
+        `).join("");
+        return `
+          <div style="margin-bottom:12px; padding:10px; background:#faf8f3; border-radius:10px; border:1px solid var(--border);">
+            <div class="row" style="justify-content:space-between; margin-bottom:8px;">
+              <strong>${DAY_NAMES[day]}</strong>
+              <button class="btn btn-ghost btn-sm" onclick="addPreviewRow(${day}, this)">+ 补一节</button>
+            </div>
+            <div class="pv-day-rows">${rowsHtml}</div>
+          </div>
+        `;
+      }).join("");
+    }
+
+    function addPreviewRow(day, btn) {
+      const box = btn.parentElement.nextElementSibling;
+      const idx = box.querySelectorAll(".preview-tt-row").length + 1;
+      const div = document.createElement("div");
+      div.className = "row preview-tt-row";
+      div.dataset.day = String(day);
+      div.style.marginBottom = "6px";
+      div.innerHTML = `
+        <input type="text" class="pv-label" value="第${idx}节" style="width:90px;" />
+        <div class="grow"><input type="text" class="pv-subject" value="" placeholder="科目" /></div>
+        <div class="grow"><input type="text" class="pv-note" value="" placeholder="备注（可选）" /></div>
+        <button class="btn btn-danger btn-sm" onclick="this.parentElement.remove()">删</button>
+      `;
+      box.appendChild(div);
+    }
+
+    function clearImportPreview() {
+      importPreviewData = null;
+      document.getElementById("ttImportPreviewWrap").style.display = "none";
+      document.getElementById("ttImportPreviewList").innerHTML = "";
+    }
+
+    async function commitImportPreview() {
+      const weekdays = {};
+      document.querySelectorAll("#ttImportPreviewList .preview-tt-row").forEach(row => {
+        const day = row.dataset.day;
+        if (!weekdays[day]) weekdays[day] = [];
+        const subject = row.querySelector(".pv-subject").value.trim();
+        if (!subject) return;
+        const order = weekdays[day].length + 1;
+        weekdays[day].push({
+          period_order: order,
+          period_label: row.querySelector(".pv-label").value.trim() || `第${order}节`,
+          subject,
+          note: row.querySelector(".pv-note").value.trim(),
+        });
+      });
+      if (!Object.keys(weekdays).length) return showToast("预览里没有有效课程");
+      try {
+        await api("/api/timetable/bulk/import", {
+          method: "PUT",
+          body: JSON.stringify({ weekdays }),
+        });
+        showToast("已成功导入整周课程表！");
+        clearImportPreview();
+        document.getElementById("ttBatchText").value = "";
+        await Promise.all([loadTimetable(), refreshStateOnly()]);
+      } catch (e) { showToast(e.message); }
+    }
+
     async function saveGeneralSettings() {
       try {
         await api("/api/settings", {
@@ -876,7 +1132,7 @@
         stateData = await api("/api/state");
         selectedWeekday = stateData.weekday || 1;
         renderState();
-        await Promise.all([loadEncouragements(), loadTemplates(), loadTimetable(), loadReminders()]);
+        await Promise.all([loadEncouragements(), loadTemplates(), loadTimetable(), loadReminders(), loadVisionConfig()]);
       } catch (e) {
         showToast(e.message);
       }

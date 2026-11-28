@@ -1,7 +1,11 @@
 # Local downloaded jailbreak / KOReader binaries (too large for git)
 kindle-packages/
 
+# Local AI agent instructions with maintainer IPs, device paths & debugging setup
+.gemini/
+
 # Runtime SQLite database and generated data
+server/data/
 nas-server/data/
 data/
 

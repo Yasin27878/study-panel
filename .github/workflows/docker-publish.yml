@@ -28,15 +28,15 @@ jobs:
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: nas-server/requirements.txt
+          cache-dependency-path: server/requirements.txt
 
       - name: Install dependencies and pytest
         run: |
           python -m pip install --upgrade pip
-          pip install -r nas-server/requirements.txt pytest httpx
+          pip install -r server/requirements.txt pytest httpx
 
       - name: Run unit and API tests
-        working-directory: nas-server
+        working-directory: server
         run: python -m pytest -v
 
   build-and-push:
@@ -73,7 +73,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ secrets.DOCKERHUB_USERNAME }}/${{ vars.DOCKERHUB_REPO || 'kindle-planner' }}
+          images: ${{ secrets.DOCKERHUB_USERNAME }}/${{ vars.DOCKERHUB_REPO || 'study-panel' }}
           tags: |
             type=ref,event=branch
             type=semver,pattern={{version}}
@@ -84,8 +84,8 @@ jobs:
       - name: Build and push multi-arch image (amd64 + arm64)
         uses: docker/build-push-action@v6
         with:
-          context: ./nas-server
-          file: ./nas-server/Dockerfile
+          context: ./server
+          file: ./server/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}

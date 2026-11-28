@@ -1,4 +1,4 @@
-"""FastAPI backend for Kindle Planner (NAS Docker service)."""
+"""FastAPI backend for Study Panel."""
 
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 
 from .db import PlannerDB
 from .renderer import render_lockscreen
+from .vision import VisionError, parse_timetable_image, parse_timetable_text
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 
@@ -37,6 +38,25 @@ class TimetableItem(BaseModel):
 
 class TimetableReplace(BaseModel):
     items: list[TimetableItem]
+
+
+class TimetableBulkReplace(BaseModel):
+    weekdays: dict[str, list[TimetableItem]]
+
+
+class VisionConfigUpdate(BaseModel):
+    api_base: str | None = None
+    api_key: str | None = None
+    model: str | None = None
+    clear_key: bool = False
+
+
+class TimetableParseImageRequest(BaseModel):
+    image_data_url: str = Field(min_length=10)
+
+
+class TimetableParseTextRequest(BaseModel):
+    text: str = Field(min_length=1)
 
 
 class TodoCreate(BaseModel):
@@ -96,7 +116,7 @@ class PinLoginRequest(BaseModel):
 
 
 def create_app(db_path: str | Path | None = None) -> FastAPI:
-    app = FastAPI(title="Kindle Planner", version="1.0.0")
+    app = FastAPI(title="Study Panel", version="0.1.0")
     db = PlannerDB(db_path=db_path)
 
     def _admin_pin() -> str:
@@ -126,8 +146,16 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         raise HTTPException(status_code=401, detail="设备令牌校验失败")
 
     @app.get("/", include_in_schema=False)
-    def index() -> FileResponse:
-        return FileResponse(STATIC_DIR / "index.html")
+    def student_home() -> FileResponse:
+        return FileResponse(STATIC_DIR / "student.html")
+
+    @app.get("/admin", include_in_schema=False)
+    def admin_panel() -> FileResponse:
+        return FileResponse(STATIC_DIR / "admin.html")
+
+    @app.get("/student", include_in_schema=False)
+    def student_alias() -> FileResponse:
+        return FileResponse(STATIC_DIR / "student.html")
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
@@ -197,6 +225,55 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         return db.replace_weekday_timetable(
             weekday, [item.model_dump() for item in body.items]
         )
+
+    @app.put("/api/timetable/bulk/import", dependencies=[Depends(require_admin)])
+    def replace_timetable_bulk(body: TimetableBulkReplace) -> list[dict[str, Any]]:
+        converted: dict[int, list[dict[str, Any]]] = {}
+        for day_key, items in body.weekdays.items():
+            if str(day_key).isdigit():
+                day_num = int(day_key)
+                if 1 <= day_num <= 7:
+                    converted[day_num] = [item.model_dump() for item in items]
+        if not converted:
+            raise HTTPException(status_code=400, detail="至少需要导入一天（1..7）的课表")
+        return db.replace_bulk_timetable(converted)
+
+    @app.get("/api/vision/config", dependencies=[Depends(require_admin)])
+    def get_vision_config() -> dict[str, Any]:
+        cfg = db.get_vision_config()
+        cfg.pop("_raw_key", None)
+        return cfg
+
+    @app.put("/api/vision/config", dependencies=[Depends(require_admin)])
+    def update_vision_config(body: VisionConfigUpdate) -> dict[str, Any]:
+        return db.update_vision_config(
+            api_base=body.api_base,
+            api_key=body.api_key,
+            model=body.model,
+            clear_key=body.clear_key,
+        )
+
+    @app.post("/api/timetable/parse-image", dependencies=[Depends(require_admin)])
+    def parse_timetable_from_image(body: TimetableParseImageRequest) -> dict[str, Any]:
+        cfg = db.get_vision_config()
+        try:
+            weekdays = parse_timetable_image(
+                image_data_url=body.image_data_url,
+                api_base=cfg["api_base"],
+                api_key=cfg["_raw_key"],
+                model=cfg["model"],
+            )
+            return {"ok": True, "weekdays": weekdays}
+        except VisionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/timetable/parse-text", dependencies=[Depends(require_admin)])
+    def parse_timetable_from_text(body: TimetableParseTextRequest) -> dict[str, Any]:
+        try:
+            weekdays = parse_timetable_text(body.text)
+            return {"ok": True, "weekdays": weekdays}
+        except VisionError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/todos", dependencies=[Depends(require_admin)])
     def create_todo(body: TodoCreate) -> dict[str, Any]:

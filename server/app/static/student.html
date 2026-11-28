@@ -1,0 +1,529 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
+  <title>Study Panel · 学生看板</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 12px 14px 28px;
+      background: #ffffff;
+      color: #111111;
+      font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+      line-height: 1.45;
+    }
+    .wrap {
+      max-width: 780px;
+      margin: 0 auto;
+    }
+    .header-box {
+      border: 2px solid #111111;
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      background: #ffffff;
+    }
+    .header-top {
+      display: table;
+      width: 100%;
+    }
+    .header-left {
+      display: table-cell;
+      vertical-align: middle;
+    }
+    .header-right {
+      display: table-cell;
+      vertical-align: middle;
+      text-align: right;
+      white-space: nowrap;
+    }
+    .title {
+      font-size: 20px;
+      font-weight: 700;
+      margin: 0;
+    }
+    .sub {
+      font-size: 13px;
+      color: #444444;
+      margin-top: 3px;
+    }
+    .btn {
+      display: inline-block;
+      border: 2px solid #111111;
+      background: #ffffff;
+      color: #111111;
+      font-size: 14px;
+      font-weight: 700;
+      padding: 8px 13px;
+      border-radius: 6px;
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .btn-dark {
+      background: #111111;
+      color: #ffffff;
+    }
+    .btn-sm {
+      padding: 5px 10px;
+      font-size: 13px;
+    }
+    .card {
+      border: 2px solid #111111;
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      background: #ffffff;
+    }
+    .card-head {
+      display: table;
+      width: 100%;
+      margin-bottom: 8px;
+      padding-bottom: 6px;
+      border-bottom: 1px solid #cccccc;
+    }
+    .card-title {
+      display: table-cell;
+      vertical-align: middle;
+      font-size: 16px;
+      font-weight: 700;
+    }
+    .card-action {
+      display: table-cell;
+      vertical-align: middle;
+      text-align: right;
+      white-space: nowrap;
+    }
+    .quote-text {
+      font-size: 17px;
+      font-weight: 600;
+      margin: 4px 0 0;
+    }
+    .reminder-box {
+      border: 3px solid #111111;
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      background: #f2f2f2;
+      display: none;
+    }
+    .reminder-item {
+      padding: 8px 0;
+      border-top: 1px solid #cccccc;
+    }
+    .reminder-item:first-child {
+      border-top: none;
+      padding-top: 0;
+    }
+    .token-box {
+      border: 2px dashed #111111;
+      border-radius: 8px;
+      padding: 12px 14px;
+      margin-bottom: 12px;
+      display: none;
+    }
+    .token-input {
+      width: 65%;
+      padding: 8px 10px;
+      font-size: 14px;
+      border: 2px solid #111111;
+      border-radius: 6px;
+      background: #ffffff;
+      color: #111111;
+      vertical-align: middle;
+    }
+    .progress-track {
+      width: 100%;
+      height: 12px;
+      border: 1px solid #111111;
+      border-radius: 4px;
+      background: #ffffff;
+      margin: 6px 0 10px;
+      overflow: hidden;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: #111111;
+    }
+    .todo-row {
+      display: table;
+      width: 100%;
+      border: 1px solid #bbbbbb;
+      border-radius: 6px;
+      padding: 10px 10px;
+      margin-bottom: 8px;
+      cursor: pointer;
+      background: #ffffff;
+    }
+    .todo-row.done {
+      background: #f4f4f4;
+      border-color: #cccccc;
+      color: #555555;
+    }
+    .todo-check-cell {
+      display: table-cell;
+      width: 34px;
+      vertical-align: middle;
+    }
+    .check-box {
+      display: inline-block;
+      width: 24px;
+      height: 24px;
+      line-height: 20px;
+      text-align: center;
+      border: 2px solid #111111;
+      border-radius: 4px;
+      font-size: 16px;
+      font-weight: 700;
+      background: #ffffff;
+      color: #111111;
+    }
+    .todo-row.done .check-box {
+      background: #111111;
+      color: #ffffff;
+    }
+    .todo-text-cell {
+      display: table-cell;
+      vertical-align: middle;
+    }
+    .todo-title {
+      font-size: 16px;
+      font-weight: 600;
+    }
+    .todo-row.done .todo-title {
+      text-decoration: line-through;
+      font-weight: 400;
+    }
+    .todo-meta {
+      font-size: 12px;
+      color: #444444;
+      margin-top: 2px;
+    }
+    .badge {
+      display: inline-block;
+      border: 1px solid #555555;
+      border-radius: 4px;
+      padding: 1px 6px;
+      font-size: 12px;
+      margin-right: 4px;
+    }
+    .course-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    .course-table td {
+      padding: 7px 4px;
+      border-bottom: 1px solid #dddddd;
+      font-size: 15px;
+      vertical-align: top;
+    }
+    .course-table tr:last-child td {
+      border-bottom: none;
+    }
+    .course-period {
+      width: 78px;
+      color: #444444;
+      font-weight: 600;
+    }
+    .course-subject {
+      font-weight: 700;
+    }
+    .course-note {
+      color: #222222;
+      font-size: 13px;
+    }
+    .empty-tip {
+      color: #555555;
+      font-size: 14px;
+      padding: 6px 0;
+    }
+    .status-bar {
+      font-size: 12px;
+      color: #444444;
+      text-align: center;
+      margin-top: 8px;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="header-box">
+      <div class="header-top">
+        <div class="header-left">
+          <h1 class="title" id="stuTitle">Study Panel · 今日学习看板</h1>
+          <div class="sub" id="stuDate">正在同步数据...</div>
+        </div>
+        <div class="header-right">
+          <button type="button" class="btn btn-dark" onclick="loadState()">刷新同步</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="token-box" id="tokenBox">
+      <div style="font-weight:700; margin-bottom:6px;">需要验证设备访问令牌 (DEVICE_TOKEN)：</div>
+      <div>
+        <input type="password" class="token-input" id="tokenInput" placeholder="输入令牌或通过 ?token= 访问" />
+        <button type="button" class="btn btn-dark btn-sm" onclick="saveToken()">确认</button>
+      </div>
+    </div>
+
+    <div class="reminder-box" id="reminderBox"></div>
+
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title" id="parentTitle">爸爸妈妈的话</div>
+      </div>
+      <div class="quote-text" id="quoteText">加载中...</div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title" id="todoHead">今日待办打卡 (0/0)</div>
+        <div class="card-action"><span class="badge" id="todoPercent">0%</span></div>
+      </div>
+      <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
+      <div id="todoList"></div>
+    </div>
+
+    <div class="card">
+      <div class="card-head">
+        <div class="card-title" id="ttHead">今日课程表</div>
+        <div class="card-action">
+          <button type="button" class="btn btn-sm" id="ttToggleBtn" onclick="toggleTimetableMode()">看明日</button>
+        </div>
+      </div>
+      <div id="ttBody"></div>
+    </div>
+
+    <div class="status-bar">
+      <span id="statusBar">点击待办任务即可直接打卡</span>
+      <span> · </span>
+      <a href="/admin" style="color:#444444;">家长管理后台 →</a>
+    </div>
+  </div>
+
+  <script>
+    var stateData = null;
+    var showTomorrowManual = null;
+    var deviceToken = "";
+
+    function readQueryToken() {
+      var q = window.location.search || "";
+      if (q.charAt(0) === "?") q = q.substring(1);
+      var parts = q.split("&");
+      for (var i = 0; i < parts.length; i++) {
+        var kv = parts[i].split("=");
+        if (kv[0] === "token" && kv[1]) {
+          return decodeURIComponent(kv[1].replace(/\+/g, " "));
+        }
+      }
+      return "";
+    }
+
+    (function initToken() {
+      var urlTok = readQueryToken();
+      if (urlTok) {
+        deviceToken = urlTok;
+        try { localStorage.setItem("studypanel_device_token", urlTok); } catch (e) {}
+      } else {
+        try { deviceToken = localStorage.getItem("studypanel_device_token") || ""; } catch (e) {}
+      }
+    })();
+
+    function esc(s) {
+      return String(s || "").replace(/[&<>"']/g, function (c) {
+        return { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" }[c];
+      });
+    }
+
+    function requestJson(method, url, bodyObj, cb) {
+      var xhr = new XMLHttpRequest();
+      xhr.open(method, url, true);
+      xhr.setRequestHeader("Content-Type", "application/json");
+      if (deviceToken) {
+        xhr.setRequestHeader("X-Device-Token", deviceToken);
+      }
+      xhr.onreadystatechange = function () {
+        if (xhr.readyState !== 4) return;
+        if (xhr.status === 401) {
+          document.getElementById("tokenBox").style.display = "block";
+          cb("需要验证设备令牌 (DEVICE_TOKEN)", null);
+          return;
+        }
+        if (xhr.status < 200 || xhr.status >= 300) {
+          cb("请求失败 (HTTP " + xhr.status + ")", null);
+          return;
+        }
+        try {
+          cb(null, JSON.parse(xhr.responseText));
+        } catch (e) {
+          cb("数据解析失败", null);
+        }
+      };
+      xhr.send(bodyObj ? JSON.stringify(bodyObj) : null);
+    }
+
+    function saveToken() {
+      var val = (document.getElementById("tokenInput").value || "").replace(/^\s+|\s+$/g, "");
+      deviceToken = val;
+      try { localStorage.setItem("studypanel_device_token", val); } catch (e) {}
+      document.getElementById("tokenBox").style.display = "none";
+      loadState();
+    }
+
+    function setStatus(msg) {
+      document.getElementById("statusBar").textContent = msg;
+    }
+
+    function loadState() {
+      setStatus("正在同步...");
+      requestJson("GET", "/api/state?t=" + (new Date().getTime()), null, function (err, data) {
+        if (err) {
+          setStatus(err);
+          return;
+        }
+        stateData = data;
+        document.getElementById("tokenBox").style.display = "none";
+        renderAll();
+        setStatus("已同步 (" + (data.server_time || "") + ") · 点击任务即可直接打卡");
+      });
+    }
+
+    function renderAll() {
+      if (!stateData) return;
+      var st = stateData.settings || {};
+      var stats = stateData.stats || {};
+      var child = st.child_name || "小宝贝";
+
+      document.getElementById("stuTitle").textContent = child + " 的学习看板";
+      var restNote = st.rest_reminder_minutes > 0
+        ? (" · 护眼建议每 " + st.rest_reminder_minutes + " 分钟休息")
+        : "";
+      document.getElementById("stuDate").textContent =
+        (stateData.date || "") + " " + (stateData.weekday_cn || "") + restNote;
+
+      document.getElementById("parentTitle").textContent = st.parent_title || "爸爸妈妈的话";
+      document.getElementById("quoteText").textContent = st.encouragement || "今天也要加油哦！";
+
+      document.getElementById("todoHead").textContent =
+        "今日待办打卡 (" + (stats.done || 0) + "/" + (stats.total || 0) + ")";
+      document.getElementById("todoPercent").textContent = (stats.percent || 0) + "%";
+      document.getElementById("progressFill").style.width = (stats.percent || 0) + "%";
+
+      renderReminders();
+      renderTodos();
+      renderTimetable();
+    }
+
+    function renderReminders() {
+      var box = document.getElementById("reminderBox");
+      var list = stateData.pending_reminders || [];
+      if (!list.length) {
+        box.style.display = "none";
+        box.innerHTML = "";
+        return;
+      }
+      box.style.display = "block";
+      var html = '<div style="font-weight:700; margin-bottom:8px;">新提醒通知：</div>';
+      for (var i = 0; i < list.length; i++) {
+        var r = list[i];
+        var prefix = r.trigger_time ? ("[" + esc(r.trigger_time) + "] ") : "";
+        html +=
+          '<div class="reminder-item">' +
+            '<div style="font-size:15px; font-weight:700; margin-bottom:6px;">' + prefix + esc(r.message) + '</div>' +
+            '<button type="button" class="btn btn-dark btn-sm" onclick="ackReminder(' + r.id + ')">我知道了</button>' +
+          '</div>';
+      }
+      box.innerHTML = html;
+    }
+
+    function renderTodos() {
+      var el = document.getElementById("todoList");
+      var todos = stateData.todos || [];
+      if (!todos.length) {
+        el.innerHTML = '<div class="empty-tip">今天暂时没有安排待办任务，安心看书吧~</div>';
+        return;
+      }
+      var html = "";
+      for (var i = 0; i < todos.length; i++) {
+        var t = todos[i];
+        var cls = t.done ? "todo-row done" : "todo-row";
+        var mark = t.done ? "✓" : "";
+        var meta = '<span class="badge">' + esc(t.category || "学习") + '</span>';
+        if (t.time_hint) {
+          meta += '<span class="badge">' + esc(t.time_hint) + '</span>';
+        }
+        html +=
+          '<div class="' + cls + '" onclick="toggleTodo(' + t.id + ', ' + (!t.done ? "true" : "false") + ')">' +
+            '<div class="todo-check-cell"><span class="check-box">' + mark + '</span></div>' +
+            '<div class="todo-text-cell">' +
+              '<div class="todo-title">' + esc(t.title) + '</div>' +
+              '<div class="todo-meta">' + meta + '</div>' +
+            '</div>' +
+          '</div>';
+      }
+      el.innerHTML = html;
+    }
+
+    function renderTimetable() {
+      var useTomorrow = showTomorrowManual !== null ? showTomorrowManual : !!stateData.show_tomorrow_timetable;
+      var courses = useTomorrow ? (stateData.tomorrow_timetable || []) : (stateData.today_timetable || []);
+      var title = useTomorrow
+        ? ("明日课程预览 (" + (stateData.tomorrow_weekday_cn || "") + ")")
+        : ("今日课程表 (" + (stateData.weekday_cn || "") + ")");
+      document.getElementById("ttHead").textContent = title;
+      document.getElementById("ttToggleBtn").textContent = useTomorrow ? "看今日" : "看明日";
+
+      var el = document.getElementById("ttBody");
+      if (!courses.length) {
+        el.innerHTML = '<div class="empty-tip">当天暂无安排课程</div>';
+        return;
+      }
+      var rows = '<table class="course-table">';
+      for (var i = 0; i < courses.length; i++) {
+        var c = courses[i];
+        var noteHtml = c.note ? ('<div class="course-note">需带/注意：' + esc(c.note) + '</div>') : "";
+        rows +=
+          '<tr>' +
+            '<td class="course-period">' + esc(c.period_label || ("第" + (i + 1) + "节")) + '</td>' +
+            '<td><div class="course-subject">' + esc(c.subject) + '</div>' + noteHtml + '</td>' +
+          '</tr>';
+      }
+      rows += '</table>';
+      el.innerHTML = rows;
+    }
+
+    function toggleTimetableMode() {
+      if (!stateData) return;
+      var current = showTomorrowManual !== null ? showTomorrowManual : !!stateData.show_tomorrow_timetable;
+      showTomorrowManual = !current;
+      renderTimetable();
+    }
+
+    function toggleTodo(id, done) {
+      setStatus("正在更新打卡状态...");
+      requestJson("POST", "/api/todos/" + id + "/toggle", { done: done }, function (err) {
+        if (err) {
+          setStatus(err);
+          return;
+        }
+        loadState();
+      });
+    }
+
+    function ackReminder(id) {
+      requestJson("POST", "/api/reminders/" + id + "/ack", null, function (err) {
+        if (err) {
+          setStatus(err);
+          return;
+        }
+        loadState();
+      });
+    }
+
+    loadState();
+  </script>
+</body>
+</html>

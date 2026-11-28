@@ -1,4 +1,4 @@
-"""Automated tests for Kindle Planner backend and 1072x1448 e-ink renderer."""
+"""Automated tests for Study Panel backend, vision parser, and 1072x1448 e-ink renderer."""
 
 from __future__ import annotations
 
@@ -92,3 +92,64 @@ def test_admin_pin_and_device_token(tmp_path: Path, monkeypatch) -> None:
     assert client.get("/api/state").status_code == 401
     assert client.get("/api/state", headers={"X-Device-Token": "kindle-secret"}).status_code == 200
     assert client.get("/api/lockscreen.png?token=kindle-secret").status_code == 200
+
+
+def test_timetable_text_parse_and_bulk_import(tmp_path: Path, monkeypatch) -> None:
+    app = create_app(db_path=tmp_path / "tt.db")
+    client = TestClient(app)
+
+    sample_table = "\n".join([
+        "节次\t周一\t周二\t周三",
+        "第1节\t语文\t数学\t英语",
+        "第2节\t体育(穿运动鞋)\t美术(带水彩笔)\t科学",
+    ])
+    res = client.post("/api/timetable/parse-text", json={"text": sample_table})
+    assert res.status_code == 200
+    wk = res.json()["weekdays"]
+    assert wk["1"][0]["subject"] == "语文"
+    assert wk["1"][1]["subject"] == "体育"
+    assert wk["1"][1]["note"] == "穿运动鞋"
+    assert wk["2"][1]["note"] == "带水彩笔"
+
+    # Bulk import into DB
+    imp = client.put("/api/timetable/bulk/import", json={"weekdays": wk})
+    assert imp.status_code == 200
+    mon = client.get("/api/timetable?weekday=1").json()
+    assert len(mon) == 2 and mon[1]["note"] == "穿运动鞋"
+
+    # Vision config save & mocked parse-image call
+    cfg_put = client.put("/api/vision/config", json={
+        "api_base": "https://example.com/v1",
+        "api_key": "sk-test-1234567890",
+        "model": "qwen-vl-max",
+    })
+    assert cfg_put.status_code == 200
+    assert cfg_put.json()["has_key"] is True
+    assert "sk-t" in cfg_put.json()["key_preview"]
+
+    import app.main as app_main
+
+    def fake_parse_image(image_data_url: str, api_base: str, api_key: str, model: str):
+        assert api_base == "https://example.com/v1"
+        assert api_key == "sk-test-1234567890"
+        assert model == "qwen-vl-max"
+        return {"1": [{"period_order": 1, "period_label": "第1节", "subject": "阅读", "note": ""}]}
+
+    monkeypatch.setattr(app_main, "parse_timetable_image", fake_parse_image)
+    img_res = client.post("/api/timetable/parse-image", json={"image_data_url": "data:image/jpeg;base64,/9j/4AAQ"})
+    assert img_res.status_code == 200
+    assert img_res.json()["weekdays"]["1"][0]["subject"] == "阅读"
+
+    # Root `/` serves student E-Ink view, `/admin` serves parent panel, `/student` kept as alias
+    root_res = client.get("/")
+    assert root_res.status_code == 200
+    assert "text/html" in root_res.headers["content-type"]
+    assert "学生看板" in root_res.text
+
+    adm_res = client.get("/admin")
+    assert adm_res.status_code == 200
+    assert "家长管理面板" in adm_res.text
+
+    stu_res = client.get("/student")
+    assert stu_res.status_code == 200
+    assert "学生看板" in stu_res.text

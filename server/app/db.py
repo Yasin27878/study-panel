@@ -1,4 +1,4 @@
-"""SQLite persistence and daily task materialization for Kindle Planner."""
+"""SQLite persistence and daily task materialization for Study Panel."""
 
 from __future__ import annotations
 
@@ -98,7 +98,7 @@ def _hhmm_to_minutes(hhmm: str) -> int | None:
 
 
 class PlannerDB:
-    """Thread-safe SQLite storage layer for Kindle Planner."""
+    """Thread-safe SQLite storage layer for Study Panel."""
 
     def __init__(self, db_path: str | Path | None = None) -> None:
         raw_path = db_path or os.environ.get("PLANNER_DB") or "./data/planner.db"
@@ -316,6 +316,67 @@ class PlannerDB:
             "rest_reminder_minutes": int(raw.get("rest_reminder_minutes", "30") or 30),
         }
 
+    def get_vision_config(self) -> dict[str, Any]:
+        with self._conn() as conn:
+            rows = conn.execute(
+                "SELECT key, value FROM settings WHERE key IN ('vision_api_base', 'vision_api_key', 'vision_model')"
+            ).fetchall()
+            raw = {r["key"]: r["value"] for r in rows}
+
+        db_base = (raw.get("vision_api_base") or "").strip()
+        db_key = (raw.get("vision_api_key") or "").strip()
+        db_model = (raw.get("vision_model") or "").strip()
+        env_base = (os.environ.get("VISION_API_BASE") or "").strip()
+        env_key = (os.environ.get("VISION_API_KEY") or "").strip()
+        env_model = (os.environ.get("VISION_MODEL") or "").strip()
+
+        eff_base = db_base or env_base
+        eff_key = db_key or env_key
+        eff_model = db_model or env_model
+        preview = ""
+        if eff_key:
+            preview = (eff_key[:4] + "..." + eff_key[-4:]) if len(eff_key) > 10 else "***"
+        return {
+            "api_base": eff_base,
+            "model": eff_model,
+            "has_key": bool(eff_key),
+            "key_preview": preview,
+            "using_env_fallback": bool(not db_base and env_base),
+            "_raw_key": eff_key,
+        }
+
+    def update_vision_config(
+        self,
+        api_base: str | None = None,
+        api_key: str | None = None,
+        model: str | None = None,
+        clear_key: bool = False,
+    ) -> dict[str, Any]:
+        with self._conn() as conn:
+            if api_base is not None:
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('vision_api_base', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (api_base.strip(),),
+                )
+            if model is not None:
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('vision_model', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (model.strip(),),
+                )
+            if clear_key:
+                conn.execute("DELETE FROM settings WHERE key = 'vision_api_key'")
+            elif api_key is not None and api_key.strip() != "":
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('vision_api_key', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (api_key.strip(),),
+                )
+        cfg = self.get_vision_config()
+        cfg.pop("_raw_key", None)
+        return cfg
+
     def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
         allowed = {
             "child_name",
@@ -474,23 +535,41 @@ class PlannerDB:
                 ).fetchall()
             return [dict(r) for r in rows]
 
+    @staticmethod
+    def _replace_weekday_rows(
+        conn: sqlite3.Connection,
+        weekday: int,
+        items: list[dict[str, Any]],
+    ) -> None:
+        conn.execute("DELETE FROM timetable WHERE weekday = ?", (weekday,))
+        for idx, item in enumerate(items, start=1):
+            subject = str(item.get("subject", "")).strip()
+            if not subject:
+                continue
+            period_label = str(item.get("period_label") or f"第{idx}节").strip()
+            note = str(item.get("note") or "").strip()
+            order = int(item.get("period_order") or idx)
+            conn.execute(
+                "INSERT INTO timetable (weekday, period_order, period_label, subject, note) VALUES (?, ?, ?, ?, ?)",
+                (weekday, order, period_label, subject, note),
+            )
+
     def replace_weekday_timetable(self, weekday: int, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         with self._conn() as conn:
-            conn.execute("DELETE FROM timetable WHERE weekday = ?", (weekday,))
-            for idx, item in enumerate(items, start=1):
-                subject = str(item.get("subject", "")).strip()
-                if not subject:
-                    continue
-                period_label = str(item.get("period_label") or f"第{idx}节").strip()
-                note = str(item.get("note") or "").strip()
-                order = int(item.get("period_order") or idx)
-                conn.execute(
-                    "INSERT INTO timetable (weekday, period_order, period_label, subject, note) VALUES (?, ?, ?, ?, ?)",
-                    (weekday, order, period_label, subject, note),
-                )
+            self._replace_weekday_rows(conn, weekday, items)
             rows = conn.execute(
                 "SELECT * FROM timetable WHERE weekday = ? ORDER BY period_order ASC, id ASC",
                 (weekday,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def replace_bulk_timetable(self, weekdays_map: dict[int, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+        with self._conn() as conn:
+            for day, items in weekdays_map.items():
+                if 1 <= day <= 7:
+                    self._replace_weekday_rows(conn, day, items)
+            rows = conn.execute(
+                "SELECT * FROM timetable ORDER BY weekday ASC, period_order ASC, id ASC"
             ).fetchall()
             return [dict(r) for r in rows]
 

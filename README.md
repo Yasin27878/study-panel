@@ -1,89 +1,92 @@
-# Kindle Paperwhite 3 × NAS 每日计划看板
+# Study Panel
 
-把家里的 Kindle Paperwhite 3 改造成「**看书 + 课程表 + Todo 任务打卡 + 家长鼓励语 + 提醒**」学习阅读伴侣，由 NAS Docker 驱动后端与家长网页端，Kindle 端通过 KOReader 插件无缝联动。
+将电子书阅读器（Kindle + KOReader，或任意未越狱墨水屏/平板浏览器）打造为「**阅读 + 课程表 + 每日待办打卡 + 家长鼓励语 + 定时提醒**」一体化学习看板。
+
+- **学生桌面 / 网页**：提供 KOReader 原生插件（含休眠锁屏生成、SimpleUI 桌面小组件）以及免越狱、适配墨水屏高对比度的 Web 学生主页（`/`）。
+- **家长管理后台**：适配手机与电脑浏览器的 Web 后台（`/admin`），支持**拍照/选图 AI 识别导入整周课表**、每日任务模板、鼓励语库与即时/定时提醒。
 
 ---
 
 ## 目录结构
 
-- `.github/workflows/docker-publish.yml`：GitHub Actions 工作流（自动运行测试并打包推送 `amd64 + arm64` 多架构镜像到 Docker Hub）
-- `nas-server/`：NAS Docker 服务端（FastAPI + SQLite + Pillow `1072×1448` 锁屏生成 + 手机适配家长网页）
-- `nasplanner.koplugin/`：Kindle KOReader 插件（任务打卡面板、课表与鼓励语查看、弹窗提醒、休眠锁屏自动更新）
+- `server/`：后端服务（FastAPI + SQLite + Pillow `1072×1448` 锁屏渲染 + 课表识图/文本解析 + 学生端 `/` 与家长端 `/admin`）
+- `studypanel.koplugin/`：KOReader 插件（任务打卡面板、课表与鼓励语、SimpleUI 独立小组件、弹窗/护眼提醒、休眠锁屏自动更新）
+- `.github/workflows/docker-publish.yml`：GitHub Actions 工作流（自动运行 `pytest` 并构建推送 `linux/amd64` + `linux/arm64` 多架构镜像）
 
 ---
 
-## 一、 推送到 GitHub 并自动打包上传 Docker Hub
+## 一、快速部署服务端
 
-仓库已内置 [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml)。每次推送到 `main` / `master` 分支、推送 `v*` 版本标签（如 `v1.0.0`），或在 GitHub Actions 页面手动触发时，会自动执行：
-1. 运行 Python 单元测试与 API 校验；
-2. 构建 **`linux/amd64`**（群晖/威联通/飞牛等 x86 NAS）和 **`linux/arm64`**（ARM NAS/树莓派）双架构镜像并推送至 Docker Hub。
+### 方式 1：Docker Compose（推荐）
 
-### 1. 在 Docker Hub 获取 Access Token
-1. 登录 [hub.docker.com](https://hub.docker.com/) → 右上角头像 → **Account Settings** → **Personal access tokens**。
-2. 点击 **Generate new token**，权限选 **Read & Write**（或 Read, Write, Delete），生成后复制保存。
+使用预构建镜像（将 [`server/docker-compose.hub.yml`](server/docker-compose.hub.yml) 中的镜像仓库替换为你的镜像地址）或直接使用源码构建：
 
-### 2. 在 GitHub 仓库配置 Secrets
-1. 在 GitHub 上新建一个仓库（公开或私有均可）。
-2. 进入仓库页面 → **Settings** → **Secrets and variables** → **Actions** → **Repository secrets**，新增两条 Secret：
-   - **`DOCKERHUB_USERNAME`**：你的 Docker Hub 用户名（注意全小写，不要填邮箱）。
-   - **`DOCKERHUB_TOKEN`**：刚才在 Docker Hub 生成的 Access Token。
-3. *(可选)* 如想自定义镜像仓库名（默认是 `kindle-planner`），可在同一页面的 **Variables** 标签页新增 `DOCKERHUB_REPO`。
-
-### 3. 本地提交并推送到 GitHub
-在项目根目录 `/Users/yasin/WorkSpace/Kindle` 执行：
 ```bash
-git add .
-git commit -m "feat: initial Kindle planner NAS Docker & KOReader plugin"
-git remote add origin https://github.com/<你的GitHub用户名>/<仓库名>.git
-git push -u origin main
-```
-*(说明：本地测试下载的 `kindle-packages/` 已通过 `.gitignore` 自动忽略，不会被上传到 GitHub。)*
-
-推送成功后，打开 GitHub 仓库的 **Actions** 标签页即可看到自动打包与上传进度；完成后镜像地址为：
-```text
-<你的DOCKERHUB_USERNAME>/kindle-planner:latest
-```
-
----
-
-## 二、 NAS Docker 部署（二选一）
-
-### 方式 A：直接从 Docker Hub 拉取预构建镜像（最省事，推荐）
-不需要把源码传到 NAS，只需将 [`nas-server/docker-compose.hub.yml`](nas-server/docker-compose.hub.yml) 中的 `your_dockerhub_username` 改成你的 Docker Hub 用户名，放到 NAS 任意目录下执行：
-```bash
-docker compose -f docker-compose.hub.yml up -d
-```
-*(也可直接在群晖 Container Manager / 飞牛 / 绿联 Docker 界面新建 Compose 项目粘贴该文件内容启动。)*
-
-### 方式 B：本地源码直接构建
-将整个 `nas-server/` 目录上传到 NAS，在目录内执行：
-```bash
+cd server
 docker compose up -d --build
 ```
 
-启动后，手机或电脑浏览器访问 `http://<你的NAS局域网IP>:8686` 即可开始配置本周课程表、每日固定任务模板、今日任务、鼓励的话与提醒，并在「提醒与锁屏」页实时预览锁屏效果。
+常用环境变量（均可选）：
+
+| 变量 | 说明 | 默认值 |
+| :--- | :--- | :--- |
+| `TZ` | 时区（影响每日任务生成与晚间课表切换） | `Asia/Shanghai` |
+| `PLANNER_DB` | SQLite 数据库路径 | `/data/planner.db` |
+| `ADMIN_PIN` | 家长后台 `/admin` 登录口令（留空则免密） | 空 |
+| `DEVICE_TOKEN` | 阅读端与学生页接口校验令牌（留空则免校验） | 空 |
+| `VISION_API_BASE` | 课表拍照识图 OpenAI 兼容接口地址 | 空 |
+| `VISION_API_KEY` | 课表拍照识图 API Key | 空 |
+| `VISION_MODEL` | 视觉模型名称（如 `qwen-vl-max`、`gpt-4o-mini`） | 空 |
+
+*(注：`VISION_*` 也可直接在网页后台 `/admin` →「课程表」→「AI 识图接口设置」里在线填写并保存，无需重启容器。)*
+
+### 方式 2：本地 Python 直接运行
+
+```bash
+cd server
+./run_local.sh
+```
+
+首次运行会自动创建 `.venv` 并安装 [`requirements.txt`](server/requirements.txt) 依赖，默认监听 `0.0.0.0:8686`。
 
 ---
 
-## 三、 Kindle KOReader 插件安装与配置
+## 二、Web 端访问说明
 
-1. 用数据线将 Kindle 连接到电脑。
-2. 将整个 **`nasplanner.koplugin`** 文件夹复制到 Kindle 的：
-   ```text
-   /koreader/plugins/nasplanner.koplugin
-   ```
-3. 安全推出并重启 KOReader（或进 `工具 -> 更多工具 -> 插件管理` 确认勾选了「今日任务与课表」并重启 KOReader）。
-4. 连上家里 Wi-Fi 后，打开 KOReader 顶部菜单 → **工具（扳手图标）** → **今日任务与课表**：
-   1. 点 **设置 → NAS 地址**，填入 `http://<你的NAS局域网IP>:8686` 并点「保存并同步」；
-   2. 点 **设为 KOReader 休眠锁屏壁纸**（只需设一次）。
-5. *(推荐体验升级)* 在顶部菜单 → **设置 → 点击与手势 → 手势管理** 里，给常用手势绑定 **`今日任务与课表：打开面板`**，闺女随时随地一键就能打开今日清单打卡。
+服务启动在 `8686` 端口后：
+
+- **学生端主页（免越狱适用）**：`http://<服务器IP>:8686/`
+  - 专为未越狱 Kindle 体验版浏览器及平板/电子书墨水屏优化的高对比度黑白页面（`/student` 同样保留为兼容入口）。
+  - 支持直接查看鼓励语、置顶确认家长提醒、手动切换今/明日课表、点击待办直接打卡。
+  - 若启用了 `DEVICE_TOKEN`，可用 `http://<服务器IP>:8686/?token=你的令牌` 直接加为设备书签，无需知晓家长口令。
+- **家长管理后台**：`http://<服务器IP>:8686/admin`
+  - 管理今日任务、按星期重复的固定任务模板、每周课程表、常用鼓励语、弹窗与护眼间隔设置，并支持实时预览 `1072×1448` 锁屏看板。
+  - **课程表批量导入**：在「课程表」页支持**拍照/选图 AI 识别**与**表格/文本粘贴解析**（如 `周一：语文、数学、体育(穿运动鞋)`），先预览逐节微调再一键写入整周。
 
 ---
 
-## 四、 日常使用与省电说明
+## 三、KOReader 插件安装与使用（可选）
 
-* **如何实现“看书不费电 + 又能更新规划”？**
-  * 插件默认**绝不强行后台唤醒 Wi-Fi**。
-  * 平时家里如果开着 Wi-Fi，孩子唤醒阅读、打开任务面板打卡、或休眠前都会毫秒级静默同步并刷新锁屏壁纸；
-  * 如果习惯平时关掉 Wi-Fi 极致省电看书，只需要每天晚上睡前或放学回家后开一下 Wi-Fi 点一次「立即同步」，最新课程表和明天任务就会更新到锁屏上，离线也能查看和勾选打卡（下次连网自动补传）。
-* **建议在 KUAL 启动时选择 `Start KOReader (no framework)`**，可以避免亚马逊原生桌面进程在休眠瞬间抢占或覆盖你的自定义锁屏画面。
+如果你使用的是支持 KOReader 的电子书阅读器：
+
+1. 将 [`studypanel.koplugin`](studypanel.koplugin) 复制到设备的 `/koreader/plugins/studypanel.koplugin`（如升级自旧版 `nasplanner.koplugin`，请先删除旧目录，配置会自动迁移）。
+2. 重启 KOReader 后，打开顶部菜单 → **工具 → Study Panel**：
+   - **设置 → 服务器地址**：填入 `http://<服务器IP>:8686` 并点「保存并同步」；
+   - **设为 KOReader 休眠锁屏壁纸**：绑定自动同步生成的 `lockscreen.png`。
+3. **与 SimpleUI 桌面插件联动**（如已安装 SimpleUI）：
+   - **首页独立小组件**：在 SimpleUI **编辑主页布局 → 添加模块 → 扩展 (Extras)** 中可按需添加 **`每日鼓励语`**、**`今日课程表`**、**`今日待办打卡`**（支持直接在首页点击打卡）；长按各模块可通过 **Width and Position** 调整宽度（含 Free widths）并在模块设置中调节**整体缩放**与**最小高度**。
+   - **独立标签页**：可在 SimpleUI 中新建一个 **Custom Screen（自定义页面）** 放入上述 3 个小组件，再将该自定义页面绑定到 **导航栏 (Navigation Bar)**，即可拥有独立的底部导航 Tab；也可直接将 **`今日任务`** / **`同步计划`** 快捷动作添加到导航栏。
+4. **省电原则**：插件不会在后台主动唤醒 Wi-Fi；联网打开面板、唤醒或休眠前会自动静默同步，断网时也支持离线打卡并在下次联网自动补传。
+
+---
+
+## 四、测试与镜像构建
+
+运行后端单元测试：
+
+```bash
+cd server
+.venv/bin/python -m pytest -v
+```
+
+如果 Fork 本仓库并启用 [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml)，在 GitHub Repository Secrets 中配置 `DOCKERHUB_USERNAME` 与 `DOCKERHUB_TOKEN`（可选 Variables 配置 `DOCKERHUB_REPO`，默认 `study-panel`）即可在推送时自动测试并发布多架构 Docker 镜像。

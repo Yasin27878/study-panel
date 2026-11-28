@@ -4,6 +4,14 @@
 
 ---
 
+## [v0.1.2] - 2026-11-28
+
+### 调整与优化
+- 移除学生端主页（`/`）底部直达家长管理后台（`/admin`）的跳转链接，保持学生界面纯净，防止误点进入后台。
+- 精简 [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml) 标签策略（仅保留 `v*` 语义化版本与 `latest`，不再生成 `sha-*` 与分支标签），并修复根 [`README.md`](README.md) 自动同步至 Docker Hub Repository Overview。
+
+---
+
 ## [v0.1.1] - 2026-11-28
 
 ### 文档与工程完善

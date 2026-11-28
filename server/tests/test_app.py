@@ -140,11 +140,12 @@ def test_timetable_text_parse_and_bulk_import(tmp_path: Path, monkeypatch) -> No
     assert img_res.status_code == 200
     assert img_res.json()["weekdays"]["1"][0]["subject"] == "阅读"
 
-    # Root `/` serves student E-Ink view, `/admin` serves parent panel, `/student` kept as alias
+    # Root `/` serves student E-Ink view (without /admin link), `/admin` serves parent panel
     root_res = client.get("/")
     assert root_res.status_code == 200
     assert "text/html" in root_res.headers["content-type"]
     assert "学生看板" in root_res.text
+    assert "/admin" not in root_res.text
 
     adm_res = client.get("/admin")
     assert adm_res.status_code == 200

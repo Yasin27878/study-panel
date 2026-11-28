@@ -4,6 +4,16 @@
 
 ---
 
+## [v0.1.1] - 2026-11-28
+
+### 文档与工程完善
+- 新增根目录 [`CHANGELOG.md`](CHANGELOG.md) 版本变更记录与 [`server/README.md`](server/README.md) 服务端独立说明文档。
+- 新增本地学生主页、家长管理后台与 `1072×1448` 锁屏看板预览截图并嵌入 [`README.md`](README.md)。
+- 精简 [`README.md`](README.md) 使用指引（移除 CI/镜像构建运维细节）。
+- 在 [`.github/workflows/docker-publish.yml`](.github/workflows/docker-publish.yml) 中增加自动同步 `server/README.md` 至 Docker Hub 仓库介绍步骤。
+
+---
+
 ## [v0.1.0] - 2026-11-28
 
 ### 亮点功能

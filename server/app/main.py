@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -10,11 +11,17 @@ from fastapi import Depends, FastAPI, Header, HTTPException, Response
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
-from .db import PlannerDB
+from .db import PlannerDB, state_fingerprint
 from .renderer import render_lockscreen
 from .vision import VisionError, parse_timetable_image, parse_timetable_text
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+# The Kindle plugin must never show a lockscreen that does not match the panel
+# page, so every lockscreen byte stream is tagged with the fingerprint of the
+# exact state snapshot that produced it. Rendered PNGs are memoized per
+# (fingerprint, HH:MM) to keep repeated downloads cheap on small NAS hardware.
+LOCKSCREEN_CACHE_MAX_ENTRIES = 6
 
 
 class SettingsUpdate(BaseModel):
@@ -116,8 +123,21 @@ class PinLoginRequest(BaseModel):
 
 
 def create_app(db_path: str | Path | None = None) -> FastAPI:
-    app = FastAPI(title="Study Panel", version="0.1.4")
+    app = FastAPI(title="Study Panel", version="0.1.5")
     db = PlannerDB(db_path=db_path)
+    lockscreen_cache: dict[str, bytes] = {}
+
+    def _render_lockscreen_cached(state: dict[str, Any]) -> tuple[str, bytes]:
+        fingerprint = state_fingerprint(state)
+        cache_key = f"{fingerprint}@{state.get('server_time', '')}"
+        cached = lockscreen_cache.get(cache_key)
+        if cached is not None:
+            return fingerprint, cached
+        png_bytes = render_lockscreen(state)
+        if len(lockscreen_cache) >= LOCKSCREEN_CACHE_MAX_ENTRIES:
+            lockscreen_cache.clear()
+        lockscreen_cache[cache_key] = png_bytes
+        return fingerprint, png_bytes
 
     def _admin_pin() -> str:
         return (os.environ.get("ADMIN_PIN") or "").strip()
@@ -169,17 +189,33 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         raise HTTPException(status_code=401, detail="口令不正确")
 
     @app.get("/api/state", dependencies=[Depends(require_device_or_admin)])
-    def get_state() -> dict[str, Any]:
-        return db.get_state()
+    def get_state(response: Response) -> dict[str, Any]:
+        state = db.get_state()
+        fingerprint = state_fingerprint(state)
+        # A reverse proxy or a browser must never serve a stale snapshot: the
+        # Kindle panel would then disagree with the freshly rendered lockscreen.
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["X-StudyPanel-Fingerprint"] = fingerprint
+        return {**state, "fingerprint": fingerprint}
 
     @app.get("/api/lockscreen.png", dependencies=[Depends(require_device_or_admin)])
-    def get_lockscreen() -> Response:
+    def get_lockscreen(v: str = "") -> Response:
+        # `v` is a client-side cache buster (state fingerprint or timestamp);
+        # it only exists to defeat intermediate image caches.
+        del v
         state = db.get_state()
-        png_bytes = render_lockscreen(state)
+        fingerprint, png_bytes = _render_lockscreen_cached(state)
         return Response(
             content=png_bytes,
             media_type="image/png",
-            headers={"Cache-Control": "no-store, max-age=0"},
+            headers={
+                "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                "Pragma": "no-cache",
+                "ETag": f'"{fingerprint}"',
+                "X-StudyPanel-Fingerprint": fingerprint,
+                "X-StudyPanel-Rendered-At": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+            },
         )
 
     @app.post("/api/todos/{todo_id}/toggle", dependencies=[Depends(require_device_or_admin)])

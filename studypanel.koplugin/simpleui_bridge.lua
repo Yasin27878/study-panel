@@ -58,22 +58,31 @@ function SimpleUIBridge.stateSignature(state)
     local stats = state.stats or {}
     local parts = {
         tostring(state.date or ""),
+        tostring(state.weekday or ""),
         tostring(state.active_timetable_title or ""),
         state.show_tomorrow_timetable and "1" or "0",
         tostring(settings.evening_switch_hour or ""),
+        tostring(settings.child_name or ""),
         tostring(settings.parent_title or ""),
         tostring(settings.encouragement or ""),
         tostring(settings.encouragement_updated_at or ""),
         string.format("%d/%d/%d", stats.done or 0, stats.total or 0, stats.percent or 0),
     }
+    -- Every field a card actually paints must be part of the fingerprint,
+    -- otherwise a change (e.g. a new class time or task hint) never repaints.
     for _i, c in ipairs(state.active_timetable or {}) do
-        parts[#parts + 1] = tostring(c.subject or "") .. "/"
-            .. tostring(c.period_label or "") .. "/" .. tostring(c.note or "")
+        parts[#parts + 1] = tostring(c.period_order or "")
+            .. "/" .. tostring(c.period_label or "")
+            .. "/" .. tostring(c.subject or "")
+            .. "/" .. tostring(c.note or "")
     end
     parts[#parts + 1] = "|"
     for _i, t in ipairs(state.todos or {}) do
         parts[#parts + 1] = tostring(t.id or "") .. ":"
-            .. (t.done and "1" or "0") .. ":" .. tostring(t.title or "")
+            .. (t.done and "1" or "0") .. ":"
+            .. tostring(t.title or "") .. ":"
+            .. tostring(t.time_hint or "") .. ":"
+            .. tostring(t.category or "")
     end
     return table.concat(parts, "#")
 end
@@ -868,6 +877,11 @@ function SimpleUIBridge.refresh()
     local refreshed = false
 
     local SE = package.loaded["engines/sui_screen_engine"]
+    if not SE then
+        -- SimpleUI may not have been required yet in this session.
+        local ok_req, mod = pcall(require, "engines/sui_screen_engine")
+        if ok_req then SE = mod end
+    end
     if SE then
         if SE.refreshAllLiveImmediate then
             refreshed = pcall(SE.refreshAllLiveImmediate, false)

@@ -35,7 +35,7 @@ docker compose -f docker-compose.hub.yml up -d
 - **学生看板主页**：`http://<服务器IP>:8686/`（兼容 `/student`，适配未越狱 Kindle 与墨水屏高对比度显示；启用 `DEVICE_TOKEN` 时可带 `?token=你的令牌`）
 - **家长管理后台**：`http://<服务器IP>:8686/admin`（今日任务、固定模板、拍照/文本批量导入课表、鼓励语、弹窗提醒与锁屏实时预览）
 - **健康检查**：`GET /api/health`
-- **锁屏图片**：`GET /api/lockscreen.png`（`1072×1448` 灰度 PNG）
+- **锁屏图片**：`GET /api/lockscreen.png`（`1072×1448` 灰度 PNG；响应头 `X-StudyPanel-Fingerprint` / `ETag` 为该图对应的状态指纹，可与 `/api/state` 返回的 `fingerprint` 对照，用于判断锁屏是否已更新到最新数据）
 
 ---
 

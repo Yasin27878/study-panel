@@ -51,6 +51,8 @@ local DEFAULT_SETTINGS = {
     cached_state = nil,
     pending_toggles = {},
     pending_acks = {},
+    lockscreen_stale = false,
+    lockscreen_synced_fp = "",
 }
 
 local function normalizeUrl(raw)
@@ -199,6 +201,13 @@ function StudyPanel:init()
     StudyPanel.active_instance = self
     self:ensureDataDir()
     self:loadSettings()
+    -- A cached snapshot whose lockscreen was never confirmed (upgraded plugin,
+    -- aborted download, crash before the swap) must be refreshed on next sync.
+    local cached_fp = self.settings.cached_state and self.settings.cached_state.fingerprint
+    if cached_fp and cached_fp ~= "" and self.settings.lockscreen_synced_fp ~= ""
+        and self.settings.lockscreen_synced_fp ~= cached_fp then
+        self.settings.lockscreen_stale = true
+    end
     self:onDispatcherRegisterActions()
     self.ui.menu:registerToMainMenu(self)
     SimpleUIBridge.register(function() return StudyPanel.active_instance end)
@@ -306,9 +315,39 @@ function StudyPanel:httpJson(method, path, payload_tbl, block_timeout, total_tim
     return true, sanitizeForDump(decoded)
 end
 
-function StudyPanel:downloadLockscreen(block_timeout, total_timeout)
+function StudyPanel:lockscreenUrl(version)
+    local base = self.settings.server_url .. "/api/lockscreen.png"
+    if version and version ~= "" then
+        return base .. "?v=" .. tostring(version)
+    end
+    -- No fingerprint known: fall back to a timestamp so an intermediate cache
+    -- (reverse proxy / NAS web gateway) can never answer with an old panel.
+    return base .. "?v=" .. tostring(os.time())
+end
+
+-- Replace `final_path` with `tmp_path` without ever leaving the device without
+-- a lockscreen: the previous file is kept as `.bak` until the swap succeeded.
+local function atomicReplaceFile(tmp_path, final_path)
+    local backup_path = final_path .. ".bak"
+    local had_old = lfs.attributes(final_path, "mode") == "file"
+    if had_old then
+        os.remove(backup_path)
+        if not os.rename(final_path, backup_path) then
+            had_old = false
+        end
+    end
+    local renamed = os.rename(tmp_path, final_path)
+    if not renamed then
+        if had_old then os.rename(backup_path, final_path) end
+        return false
+    end
+    if had_old then os.remove(backup_path) end
+    return true
+end
+
+function StudyPanel:downloadLockscreenOnce(block_timeout, total_timeout, version, expected_fp)
     if not self.settings.server_url or self.settings.server_url == "" then
-        return false, "未设置服务器地址"
+        return false, "未设置服务器地址", nil
     end
     self:ensureDataDir()
 
@@ -316,21 +355,24 @@ function StudyPanel:downloadLockscreen(block_timeout, total_timeout)
     local final_path = self:getLockscreenPath()
     local f, err = io.open(tmp_path, "wb")
     if not f then
-        return false, "无法写入缓存文件: " .. tostring(err)
+        return false, "无法写入缓存文件: " .. tostring(err), nil
     end
 
-    socketutil:set_timeout(block_timeout or 4, total_timeout or 10)
+    socketutil:set_timeout(block_timeout or 6, total_timeout or 15)
     local code, resp_headers, status = socket.skip(1, http.request{
-        url = self.settings.server_url .. "/api/lockscreen.png",
+        url = self:lockscreenUrl(version),
         method = "GET",
-        headers = self:buildHeaders(),
+        headers = self:buildHeaders({
+            ["Cache-Control"] = "no-cache, no-store, max-age=0",
+            ["Pragma"] = "no-cache",
+        }),
         sink = ltn12.sink.file(f),
     })
     socketutil:reset_timeout()
 
     if resp_headers == nil or code ~= 200 then
         os.remove(tmp_path)
-        return false, tostring(status or code or "下载失败")
+        return false, tostring(status or code or "下载失败"), nil
     end
 
     -- Verify PNG magic header (\137PNG) before swapping
@@ -339,16 +381,84 @@ function StudyPanel:downloadLockscreen(block_timeout, total_timeout)
     if check then check:close() end
     if magic ~= "\137PNG" then
         os.remove(tmp_path)
-        return false, "锁屏图片格式校验失败"
+        return false, "锁屏图片格式校验失败", nil
     end
 
-    os.remove(final_path)
-    local renamed, rename_err = os.rename(tmp_path, final_path)
-    if not renamed then
-        os.remove(tmp_path)
-        return false, "替换锁屏文件失败: " .. tostring(rename_err)
+    local fingerprint
+    if type(resp_headers) == "table" then
+        fingerprint = resp_headers["x-studypanel-fingerprint"]
     end
-    return true, final_path
+
+    -- Guard against a cache/proxy answering with an older (but valid) panel:
+    -- never swap in an image that does not belong to the snapshot we synced.
+    if expected_fp and expected_fp ~= "" and fingerprint and fingerprint ~= ""
+        and fingerprint ~= expected_fp then
+        os.remove(tmp_path)
+        return false, "锁屏图片与当前数据不一致", fingerprint, true
+    end
+
+    if not atomicReplaceFile(tmp_path, final_path) then
+        os.remove(tmp_path)
+        return false, "替换锁屏文件失败", nil
+    end
+
+    return true, final_path, fingerprint
+end
+
+-- The lockscreen came back tagged with a snapshot we do not have (typically a
+-- parent edit landed between our "/api/state" call and the PNG download). Pull
+-- the state once more: if it matches the image, adopt it so page and sleep
+-- screen are consistent again instead of reporting a false failure.
+function StudyPanel:reconcileLockscreen(server_fp)
+    if not server_fp or server_fp == "" then return false end
+    local cached = self.settings.cached_state
+    if cached and cached.fingerprint == server_fp then return true end
+
+    local ok, fresh = self:httpJson("GET", "/api/state", nil, 2, 4)
+    if not ok or type(fresh) ~= "table" or fresh.fingerprint ~= server_fp then
+        return false
+    end
+
+    self.settings.cached_state = fresh
+    self:saveSettings()
+    if self.active_menu then
+        self:refreshTaskMenu(self.active_menu)
+    end
+    -- Widget repaint is left to the caller's signature check against
+    -- `cached_state` (now the fresh snapshot), so there is only one repaint.
+    logger.info("StudyPanel: adopted a newer server snapshot while downloading the lockscreen")
+    return true
+end
+
+-- Downloads the lockscreen and makes sure the stored file really belongs to the
+-- snapshot we just synced. `expected_fp` comes from "/api/state" (fallback: from
+-- the cached snapshot). A mismatch means a cache/DNS/proxy answered with an old
+-- panel, so we retry once with a fresh cache buster and only then report failure.
+function StudyPanel:downloadLockscreen(block_timeout, total_timeout, expected_fp)
+    local last_err = "下载失败"
+    for attempt = 1, 2 do
+        local version = expected_fp
+        if attempt > 1 or not version or version == "" then
+            version = tostring(os.time()) .. "." .. tostring(attempt)
+        end
+        local ok, info, fingerprint, mismatched =
+            self:downloadLockscreenOnce(block_timeout, total_timeout, version, expected_fp)
+        if ok then
+            return true, info, fingerprint
+        end
+        last_err = tostring(info)
+        if mismatched and self:reconcileLockscreen(fingerprint) then
+            expected_fp = fingerprint
+            local ok_new, info_new, fingerprint_new =
+                self:downloadLockscreenOnce(block_timeout, total_timeout, fingerprint, fingerprint)
+            if ok_new then
+                return true, info_new, fingerprint_new
+            end
+            last_err = tostring(info_new)
+        end
+        logger.warn("StudyPanel: lockscreen download failed:", last_err)
+    end
+    return false, last_err, nil
 end
 
 function StudyPanel:flushOfflineQueues()
@@ -409,12 +519,25 @@ function StudyPanel:syncAll(interactive, refresh_lockscreen, block_timeout, tota
 
     local previous_sig = SimpleUIBridge.stateSignature(self.settings.cached_state)
     self.settings.cached_state = data_or_err
-    self:saveSettings()
+    local state_fp = data_or_err.fingerprint
     StudyPanel.last_global_sync_ts = os.time()
 
+    local lockscreen_ok = true
+    local lockscreen_err = nil
     if refresh_lockscreen ~= false then
-        self:downloadLockscreen(4, 8)
+        local ls_ok, ls_info = self:downloadLockscreen(6, 15, state_fp)
+        lockscreen_ok = ls_ok and true or false
+        if lockscreen_ok then
+            self.settings.lockscreen_stale = false
+            self.settings.lockscreen_synced_fp = state_fp or ""
+        else
+            lockscreen_err = tostring(ls_info)
+            -- Keep the old image on screen, but remember that it is outdated so
+            -- the menu/auto refresh can retry and the user can be told.
+            self.settings.lockscreen_stale = true
+        end
     end
+    self:saveSettings()
 
     -- Refresh eye-rest timer if server config changed
     if self.ui.document and self.settings.rest_minutes == nil then
@@ -428,10 +551,32 @@ function StudyPanel:syncAll(interactive, refresh_lockscreen, block_timeout, tota
     end
 
     -- A background poll that returned identical data must not repaint e-ink.
-    if interactive or SimpleUIBridge.stateSignature(data_or_err) ~= previous_sig then
-        SimpleUIBridge.refresh()
+    -- Compare against `cached_state`: downloading the lockscreen may have
+    -- adopted a newer snapshot, and the repaint must reflect what is stored.
+    local final_state = self.settings.cached_state or data_or_err
+    if interactive or SimpleUIBridge.stateSignature(final_state) ~= previous_sig then
+        if not SimpleUIBridge.refresh() then
+            logger.warn("StudyPanel: SimpleUI repaint unavailable; widgets may still show the previous snapshot")
+        end
     end
-    return true
+    return true, lockscreen_ok, lockscreen_err
+end
+
+-- Retry a lockscreen download that failed during a previous sync, using the
+-- fingerprint of the snapshot currently shown so a mismatch is still detected.
+function StudyPanel:healLockscreen(block_timeout, total_timeout)
+    local cached = self.settings.cached_state
+    local expected_fp = cached and cached.fingerprint or nil
+    local ok, info = self:downloadLockscreen(block_timeout or 6, total_timeout or 15, expected_fp)
+    self.settings.lockscreen_stale = not ok
+    if ok then
+        self.settings.lockscreen_synced_fp = expected_fp or ""
+    end
+    self:saveSettings()
+    if self.active_menu then
+        self:refreshTaskMenu(self.active_menu)
+    end
+    return ok, info
 end
 
 function StudyPanel:silentSync(force)
@@ -457,13 +602,19 @@ function StudyPanel:manualSync()
         local wait_msg = InfoMessage:new{ text = _("正在同步 Study Panel 数据与锁屏…") }
         UIManager:show(wait_msg)
         UIManager:forceRePaint()
-        local ok = self:syncAll(true, true)
+        local ok, lockscreen_ok, lockscreen_err = self:syncAll(true, true)
         UIManager:close(wait_msg)
         if ok then
             local stats = self.settings.cached_state and self.settings.cached_state.stats or {}
+            local text = string.format("同步成功！今日已完成 %d / %d 项任务。", stats.done or 0, stats.total or 0)
+            if lockscreen_ok == false then
+                -- Never fake success: the panel data is fresh, the sleep screen is not.
+                text = text .. "\n⚠ 锁屏图片未更新：" .. tostring(lockscreen_err or "下载失败")
+                    .. "\n（页面数据已是最新，可再点一次重试）"
+            end
             UIManager:show(InfoMessage:new{
-                text = string.format("同步成功！今日已完成 %d / %d 项任务。", stats.done or 0, stats.total or 0),
-                timeout = 3,
+                text = text,
+                timeout = 4,
             })
         end
     end)
@@ -517,9 +668,19 @@ function StudyPanel:autoRefreshTick()
 
     local interval = math.max(1, tonumber(self.settings.refresh_minutes) or 2) * 60
     local due = (now - (StudyPanel.last_global_sync_ts or 0)) >= interval
-    if not (stale or pending > 0 or due) then return end
+    if not (stale or pending > 0 or due) then
+        -- Panel data is fine but the sleep screen failed to update earlier:
+        -- retry the PNG alone instead of waiting for the next manual sync.
+        if self.settings.lockscreen_stale then
+            -- Keep the tick short: a hung server must not freeze the UI for the
+            -- full manual-sync timeout on every minute.
+            self:healLockscreen(4, 8)
+        end
+        return
+    end
 
-    local ok = self:syncAll(false, false, 1.5, 3)
+    -- A sync that still owes a lockscreen refresh also re-downloads the PNG.
+    local ok = self:syncAll(false, self.settings.lockscreen_stale and true or false, 1.5, 3)
     if ok then
         StudyPanel.auto_sync_fail_count = 0
         StudyPanel.auto_sync_fail_until = 0
@@ -548,13 +709,19 @@ function StudyPanel:syncFromWidget()
     local wait_msg = InfoMessage:new{ text = _("正在同步 Study Panel 数据…") }
     UIManager:show(wait_msg)
     UIManager:forceRePaint()
-    local ok = self:syncAll(true, false, 2, 4)
+    -- The widget sync is user-initiated, so the sleep screen is refreshed too:
+    -- otherwise the panel would show newer content than the lockscreen.
+    local ok, lockscreen_ok, lockscreen_err = self:syncAll(true, true, 3, 8)
     UIManager:close(wait_msg)
     if ok then
         local stats = self.settings.cached_state and self.settings.cached_state.stats or {}
+        local text = string.format("已同步：今日完成 %d / %d 项任务。", stats.done or 0, stats.total or 0)
+        if lockscreen_ok == false then
+            text = text .. "\n⚠ 锁屏图片未更新：" .. tostring(lockscreen_err or "下载失败")
+        end
         UIManager:show(InfoMessage:new{
-            text = string.format("已同步：今日完成 %d / %d 项任务。", stats.done or 0, stats.total or 0),
-            timeout = 2,
+            text = text,
+            timeout = 3,
         })
     else
         UIManager:show(InfoMessage:new{
@@ -661,9 +828,19 @@ function StudyPanel:onSuspend()
     UIManager:unschedule(self.auto_refresh_cb)
     if self.settings.auto_sync and self.settings.server_url ~= "" and NetworkMgr:isConnected() then
         local now = os.time()
-        if (now - StudyPanel.last_global_sync_ts) > 60 then
+        -- NOTE: KOReader draws the sleep screen *after* broadcasting "Suspend",
+        -- so this download only lands on screen for the *next* sleep. It is a
+        -- background heal, never a substitute for the sync-time download.
+        local stale_lockscreen = self.settings.lockscreen_stale
+        if stale_lockscreen or (now - StudyPanel.last_global_sync_ts) > 60 then
             self:flushOfflineQueues()
-            self:downloadLockscreen(2, 4)
+            if stale_lockscreen then
+                self:healLockscreen(4, 8)
+            else
+                local expected_fp = self.settings.cached_state and self.settings.cached_state.fingerprint
+                local ok = self:downloadLockscreen(4, 8, expected_fp)
+                if not ok then self.settings.lockscreen_stale = true; self:saveSettings() end
+            end
             StudyPanel.last_global_sync_ts = now
         end
     end
@@ -751,6 +928,10 @@ function StudyPanel:toggleTodoItem(todo, menu_self)
             done = done_cnt,
             percent = #state.todos > 0 and math.floor(done_cnt * 100 / #state.todos + 0.5) or 0,
         }
+        -- The local snapshot just diverged from the server one, so its
+        -- fingerprint no longer describes it: drop it rather than comparing the
+        -- freshly rendered lockscreen against a value we know is out of date.
+        state.fingerprint = nil
     end
     self:saveSettings()
 
@@ -759,7 +940,9 @@ function StudyPanel:toggleTodoItem(todo, menu_self)
         local ok = self:httpJson("POST", "/api/todos/" .. tostring(todo.id) .. "/toggle", { done = new_done }, 2, 4)
         if ok then
             synced = true
-            self:downloadLockscreen(3, 6)
+            local ls_ok = self:downloadLockscreen(4, 10)
+            self.settings.lockscreen_stale = not ls_ok
+            self:saveSettings()
         end
     end
 
@@ -847,15 +1030,42 @@ function StudyPanel:buildTaskMenuItems()
     end
 
     local pending_cnt = #self.settings.pending_toggles
-    local sync_label = pending_cnt > 0
-        and string.format("\u{f021} 同步数据并上传离线打卡 (%d)", pending_cnt)
-        or "\u{f021} 立即同步并更新锁屏"
+    local sync_label
+    if pending_cnt > 0 then
+        sync_label = string.format("\u{f021} 同步数据并上传离线打卡 (%d)", pending_cnt)
+    elseif self.settings.lockscreen_stale then
+        sync_label = "\u{f021} ⚠ 锁屏图片未更新，点此重新同步"
+    else
+        sync_label = "\u{f021} 立即同步并更新锁屏"
+    end
     table.insert(items, {
         text = sync_label,
         action_type = "sync",
     })
 
+    -- A panel image that KOReader never draws on suspend is invisible to the
+    -- user, so surface it here instead of leaving them staring at a stale or
+    -- completely different sleep screen.
+    if self:screensaverMisbound() then
+        table.insert(items, {
+            text = "\u{f071} 休眠锁屏未绑定本插件，点此修复",
+            bold = true,
+            action_type = "bind_screensaver",
+        })
+    end
+
     return items, title, subtitle
+end
+
+-- True when KOReader's screensaver was configured but does not point at our
+-- generated PNG (e.g. a book cover, another image, or a static copy pushed by
+-- some other tool). Never configured at all is not reported: that is not a bug.
+function StudyPanel:screensaverMisbound()
+    if not G_reader_settings then return false end
+    local stype = G_reader_settings:readSetting("screensaver_type")
+    local bound = G_reader_settings:readSetting("screensaver_document_cover")
+    if stype == nil and bound == nil then return false end
+    return stype ~= "document_cover" or bound ~= self:getLockscreenPath()
 end
 
 function StudyPanel:refreshTaskMenu(menu_self)
@@ -888,12 +1098,20 @@ function StudyPanel:openTaskMenu()
                 self:showTimetableViewer()
             elseif item.action_type == "sync" then
                 NetworkMgr:runWhenConnected(function()
-                    self:syncAll(true, true)
+                    local ok, lockscreen_ok, lockscreen_err = self:syncAll(true, true)
                     self:refreshTaskMenu(menu_self)
+                    if ok and lockscreen_ok == false then
+                        UIManager:show(InfoMessage:new{
+                            text = _("数据已同步，但锁屏图片未更新：") .. tostring(lockscreen_err or "下载失败"),
+                            timeout = 4,
+                        })
+                    end
                 end)
             elseif item.action_type == "config_url" then
                 UIManager:close(menu_self)
                 self:promptServerUrl()
+            elseif item.action_type == "bind_screensaver" then
+                self:applyAsScreensaver()
             end
         end,
         close_callback = function()
@@ -909,8 +1127,15 @@ end
 function StudyPanel:applyAsScreensaver()
     self:ensureDataDir()
     local target = self:getLockscreenPath()
+    local download_err = nil
     if lfs.attributes(target, "mode") ~= "file" and NetworkMgr:isConnected() and self.settings.server_url ~= "" then
-        self:downloadLockscreen(4, 8)
+        local expected_fp = self.settings.cached_state and self.settings.cached_state.fingerprint
+        local ok, info = self:downloadLockscreen(6, 15, expected_fp)
+        if not ok then
+            download_err = tostring(info)
+            self.settings.lockscreen_stale = true
+            self:saveSettings()
+        end
     end
     G_reader_settings:saveSetting("screensaver_type", "document_cover")
     G_reader_settings:saveSetting("screensaver_document_cover", target)
@@ -918,10 +1143,16 @@ function StudyPanel:applyAsScreensaver()
     G_reader_settings:saveSetting("screensaver_show_message", false)
     G_reader_settings:saveSetting("screensaver_hide_fallback_msg", true)
 
-    local msg = lfs.attributes(target, "mode") == "file"
-        and _("已设为 KOReader 休眠锁屏壁纸！以后合盖或按电源键休眠就会显示今日课程与任务。")
-        or _("已绑定 KOReader 锁屏壁纸路径！请再点一次「立即同步并更新锁屏」把锁屏图拉到本地即可。")
-    UIManager:show(InfoMessage:new{ text = msg, timeout = 4 })
+    local msg
+    if lfs.attributes(target, "mode") == "file" then
+        msg = _("已设为 KOReader 休眠锁屏壁纸！以后合盖或按电源键休眠就会显示今日课程与任务。")
+    elseif download_err then
+        msg = _("已绑定锁屏壁纸路径，但锁屏图片下载失败：") .. download_err
+            .. _("\n请检查服务器地址与 Wi-Fi 后再点一次「立即同步并更新锁屏」。")
+    else
+        msg = _("已绑定 KOReader 锁屏壁纸路径！请再点一次「立即同步并更新锁屏」把锁屏图拉到本地即可。")
+    end
+    UIManager:show(InfoMessage:new{ text = msg, timeout = 5 })
 end
 
 function StudyPanel:promptServerUrl()

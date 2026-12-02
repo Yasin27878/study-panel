@@ -80,6 +80,44 @@ def test_api_crud_toggle_and_lockscreen_png(tmp_path: Path) -> None:
     assert img.mode == "L"
 
 
+def test_state_and_lockscreen_share_fingerprint(tmp_path: Path) -> None:
+    """The lockscreen PNG must always belong to the exact snapshot /api/state served."""
+    app = create_app(db_path=tmp_path / "fp.db")
+    client = TestClient(app)
+
+    r_todo = client.post("/api/todos", json={"title": "朗读课文 10 分钟", "category": "阅读", "time_hint": "20:00"})
+    assert r_todo.status_code == 200
+
+    state_res = client.get("/api/state")
+    assert state_res.status_code == 200
+    assert "no-store" in state_res.headers["cache-control"]
+    fingerprint = state_res.json()["fingerprint"]
+    assert fingerprint
+    assert state_res.headers["x-studypanel-fingerprint"] == fingerprint
+
+    png_first = client.get("/api/lockscreen.png")
+    assert png_first.status_code == 200
+    assert png_first.headers["x-studypanel-fingerprint"] == fingerprint
+    assert "no-store" in png_first.headers["cache-control"]
+
+    # A cache buster (as sent by the Kindle plugin) may not change the content:
+    # the render is memoized per (fingerprint, HH:MM). Skip the byte comparison
+    # when the clock rolled into a new minute between the two calls.
+    same_minute = client.get(f"/api/lockscreen.png?v={fingerprint}")
+    assert same_minute.headers["x-studypanel-fingerprint"] == fingerprint
+    if client.get("/api/state").json()["server_time"] == state_res.json()["server_time"]:
+        assert same_minute.content == png_first.content
+
+    # A real change must move both the fingerprint and the rendered image.
+    todo_id = r_todo.json()["id"]
+    assert client.post(f"/api/todos/{todo_id}/toggle", json={"done": True}).status_code == 200
+    state_after = client.get("/api/state").json()
+    assert state_after["fingerprint"] != fingerprint
+    png_after = client.get("/api/lockscreen.png")
+    assert png_after.headers["x-studypanel-fingerprint"] == state_after["fingerprint"]
+    assert png_after.content != png_first.content
+
+
 def test_admin_pin_and_device_token(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("ADMIN_PIN", "1234")
     monkeypatch.setenv("DEVICE_TOKEN", "kindle-secret")

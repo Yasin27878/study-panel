@@ -8,7 +8,7 @@
 ## 1. 项目概览与当前状态
 
 - **项目名称**：Study Panel
-- **当前版本**：`v0.1.4`（代码已升版，Git tag / Docker Hub 标签待本次发布推送；发布后对应 `0.1.4`、`0.1`、`latest`）
+- **当前版本**：`v0.1.5`（代码已升版，Git tag / Docker Hub 标签待本次发布推送；发布后对应 `0.1.5`、`0.1`、`latest`）
 - **核心目标**：将电子书阅读器（越狱后的 Kindle + KOReader / SimpleUI，或任意未越狱墨水屏 / 平板浏览器）打造为「阅读 + 课程表 + 每日待办打卡 + 家长鼓励语 + 定时提醒」一体化学习看板。
 - **核心组成**：
   1. **服务端与双端 Web（`server/`）**：FastAPI + SQLite + Pillow，提供 REST API、学生墨水屏主页、家长管理后台、AI/文本批量课表导入，以及 `1072×1448` 墨水屏灰度锁屏 PNG 渲染。
@@ -23,7 +23,7 @@
 .
 ├── .github/workflows/docker-publish.yml  # CI：pytest -> 多架构 Docker 构建推送 -> Docker Hub Overview 同步
 ├── .gemini/GEMINI.md                     # (gitignore) 本地开发机 IP、Kindle 真机调试路径与私有备忘
-├── CHANGELOG.md                          # 版本变更记录（v0.1.0 ~ v0.1.4）
+├── CHANGELOG.md                          # 版本变更记录（v0.1.0 ~ v0.1.5）
 ├── README.md                             # 面向用户的公开项目说明（含预览截图，不含运维/私有配置）
 ├── docs/
 │   ├── AGENT_HANDOFF.md                  # 本文件：项目现状与 Agent 交接指南
@@ -37,7 +37,7 @@
 │   ├── docker-compose.hub.yml            # Docker Hub 预构建镜像 Compose
 │   ├── fonts/NotoSansCJKsc-Regular.otf   # 锁屏渲染中文字体
 │   ├── app/
-│   │   ├── main.py                       # FastAPI 入口（version="0.1.4"）、路由与鉴权
+│   │   ├── main.py                       # FastAPI 入口（version="0.1.5"）、路由与鉴权、锁屏渲染缓存
 │   │   ├── db.py                         # SQLite 数据模型、模板按星期实例化、课表批量替换、Vision 配置
 │   │   ├── renderer.py                   # 1072x1448 8-bit 灰度墨水屏锁屏 PNG 渲染
 │   │   ├── vision.py                     # OpenAI 兼容视觉 API 客户端（stdlib urllib）+ 文本/表格课表解析
@@ -45,9 +45,9 @@
 │   │       ├── student.html              # 学生端墨水屏 Web 主页（ES5 + XHR，极简黑白高对比）
 │   │       └── admin.html                # 家长端管理后台（含 AI 拍照/文本导入课表、锁屏预览）
 │   └── tests/
-│       └── test_app.py                   # 核心单测与 API 集成测试
+│       └── test_app.py                   # 核心单测、API 集成测试与锁屏指纹一致性测试
 └── studypanel.koplugin/
-    ├── _meta.lua                         # 插件元信息（version = "0.1.4"）
+    ├── _meta.lua                         # 插件元信息（version = "0.1.5"）
     ├── main.lua                          # 插件主逻辑、设置持久化、按需/定时同步（含退避）、弹窗/课表/护眼提醒、锁屏绑定
     └── simpleui_bridge.lua               # SimpleUI 集成：3 个可缩放首页组件（含过期提示/手动同步）+ 状态指纹 + 2 个快捷动作
 ```
@@ -72,6 +72,7 @@
     - `POST /api/timetable/parse-text`：免 API Key 解析 Markdown 表格、CSV/TSV 或纯文本课表。
     - `POST /api/timetable/bulk/import`：前端预览微调后整周替换写入（复用 `_replace_weekday_rows()`）。
   - **锁屏渲染（`renderer.py`）**：生成 `1072×1448` 8-bit 灰度 PNG，展示日期、鼓励语、今/明日课表与待办进度。
+  - **锁屏与页面一致性（v0.1.5 新增）**：`db.state_fingerprint()` 对「日期 / 课表 / 待办 / 进度 / 鼓励语」等渲染字段做 sha1 短指纹，`/api/state` 返回 `fingerprint` 字段，`/api/lockscreen.png` 在响应头返回同一指纹（`X-StudyPanel-Fingerprint`、`ETag`），并按「指纹 + HH:MM」缓存渲染结果；两接口均带 `no-store` 头，防止代理/浏览器缓存导致锁屏图落后于页面。
 
 ### 3.2 KOReader 插件与 SimpleUI（`studypanel.koplugin/`）
 - **核心体验**：
@@ -91,6 +92,10 @@
     - **失败退避**：`StudyPanel.auto_sync_fail_until` / `auto_sync_fail_count` 按 2/4/8 分钟递增，最长 10 分钟重试一次；联网事件（`onNetworkConnected`）会清零退避。
     - **手动兜底**：卡片数据过期时显示 `⚠ 数据为 X，点此同步`，点击该卡片直接同步（否则仍打开查看器）；`studypanel_todos` 在 `direct_toggle = true` 时底部追加 `↻ 同步 · 更新于 HH:MM` 行（见 §5 坑点 4，该行只在父卡片无 `tap` 时添加）。入口统一走 `StudyPanel:syncFromWidget()`，另有既有 QuickAction `studypanel_sync` → `manualSync()`。
     - **模块内联刷新**：三个模块均注册 `M.onResume`（`_makeOnResume`），仅在指纹变化时返回 `"rebuild"`，使 SimpleUI 停靠屏幕恢复到前台时按需重建而不是每次全量重绘。
+  - **锁屏更新链路（v0.1.5 新增）**：
+    - `syncAll(interactive, refresh_lockscreen, ...)` 返回 `(ok, lockscreen_ok, lockscreen_err)`；`downloadLockscreen(block, total, expected_fp)` → `downloadLockscreenOnce()`：带 `?v=` cache buster 与 `Cache-Control: no-cache`，校验 PNG magic + `X-StudyPanel-Fingerprint`，指纹不符或网络失败自动重试一次，换图走 `atomicReplaceFile()`（旧图先转 `.bak`，失败回滚）。
+    - 失败时写入 `settings.lockscreen_stale = true`：菜单同步项显示 `⚠ 锁屏图片未更新，点此重新同步`，`manualSync()` 成功提示中附带失败原因，`autoRefreshTick()` 在数据本身不需要同步时调用 `healLockscreen()` 只补下 PNG。
+    - **绑定自检**：`screensaverMisbound()` 检查 `screensaver_type`/`screensaver_document_cover` 是否指向本插件生成的 PNG；指向别处时任务面板追加「⚠ 休眠锁屏未绑定本插件，点此修复」（调用 `applyAsScreensaver()`）。这同时覆盖「用其它工具把面板图静态拷进原生锁屏目录」导致永不更新的情况。
   - **自定义底部选项卡说明**：SimpleUI 支持通过其原生设置路径创建独立「学习面板」页面并挂载至底部导航栏（`主页 -> 额外自定义屏幕`，然后在 `功能栏 -> 导航栏 -> 选项卡` 绑定）。
 
 ---
@@ -99,7 +104,7 @@
 
 ### 4.1 测试与本地运行
 ```bash
-# 运行后端测试（当前 4 个测试用例应全部通过）
+# 运行后端测试（当前 5 个测试用例应全部通过）
 cd server && .venv/bin/python -m pytest -v
 
 # 启动本地开发服务（默认 http://0.0.0.0:8686）
@@ -114,8 +119,8 @@ cd server && ./run_local.sh --reload
   - `studypanel.koplugin/_meta.lua` 中的 `version = "x.y.z"`
   - `CHANGELOG.md` 新增对应版本变更说明
 - **Git & Docker Hub 标签规范**：
-  - Git Tag 使用 `v` 前缀（如 `v0.1.4`）；
-  - `.github/workflows/docker-publish.yml` 已配置 `docker/metadata-action@v5`，Docker Hub 仅发布无 `v` 前缀的语义化标签（`0.1.4`、`0.1`、`latest`），**不生成 `sha-*` 或分支标签**。
+  - Git Tag 使用 `v` 前缀（如 `v0.1.5`）；
+  - `.github/workflows/docker-publish.yml` 已配置 `docker/metadata-action@v5`，Docker Hub 仅发布无 `v` 前缀的语义化标签（`0.1.5`、`0.1`、`latest`），**不生成 `sha-*` 或分支标签**。
 - **Docker Hub Overview 自动同步**：
   - Workflow 会在推送前将 `README.md` 中的相对图片路径 `src="docs/images/..."` 自动转换为 `https://raw.githubusercontent.com/<repo>/main/docs/images/...`，再通过 `peter-evans/dockerhub-description@v4` 同步。
   - GitHub Secret `DOCKERHUB_TOKEN` 需具备 `Read, Write, Delete` 权限，`short-description` 长度须 `<= 100` 字符。
@@ -141,6 +146,12 @@ cd server && ./run_local.sh --reload
    - 给任一卡片新增渲染字段时，**必须同步把它加入 `stateSignature()`**，否则数据变化后该卡片不会自动刷新。
 7. **`syncAll` 重入保护**：
    - `syncAll()` 使用 `self._sync_in_flight` 防止定时轮询与手动同步并发；`autoRefreshTick()` 在调用前也应检查该标志，避免把"正在同步"误判为失败并触发退避。
+8. **锁屏图必须可校验、可重试、不可假成功（v0.1.5）**：
+   - 页面数据来自 `/api/state`，锁屏图来自 `/api/lockscreen.png`，两者是**两次独立请求**：图片一旦被代理/网关缓存、下载超时或渲染竞态，就会出现「页面是新的、锁屏是旧的」。因此下载必须带 `?v=<fingerprint|timestamp>` 与 `Cache-Control: no-cache`，并比对响应头 `X-StudyPanel-Fingerprint` 与本地 `cached_state.fingerprint`。
+   - 下载失败**不得**静默吞掉：`syncAll()` 返回 `(ok, lockscreen_ok, lockscreen_err)`，失败时置 `settings.lockscreen_stale = true`，菜单显示「⚠ 锁屏图片未更新」并在后台自动重试；`manualSync()` 必须在成功提示里附带警告。
+   - 换图必须**先备份再原子替换**（`atomicReplaceFile`），禁止先 `os.remove` 旧图再 `rename`，否则替换失败会同时失去旧图与新图，KOReader 会退回随机图片模式。
+   - `toggleTodoItem()` 在本地改动缓存后必须清空 `cached_state.fingerprint`（本地快照已与服务端不一致），否则会拿旧指纹去校验新渲染的锁屏图而误报不一致。
+   - KOReader 的休眠流程是 `Screensaver:show()` → `PowerD:beforeSuspend()` → 广播 `Suspend`，即 `onSuspend` 里的下载**只对下一次休眠生效**，不能当作当次锁屏的补救手段。
 
 ---
 
@@ -148,6 +159,10 @@ cd server && ./run_local.sh --reload
 
 ### 6.1 v0.1.4 已完成
 - **SimpleUI 小组件自动刷新 + 手动兜底**：见 §3.2「小组件数据新鲜度」。默认每 2 分钟按需轮询，数据无变化不重绘，失败指数退避；卡片过期提示 + 手动同步入口。真机（Kindle Paperwhite 3 + SimpleUI）仍需实测功耗与刷新观感。
+
+### 6.2 v0.1.5 已完成
+- **锁屏与面板一致性**：见 §3.1「锁屏与页面一致性」与 §5 坑点 8。服务端指纹 + 渲染缓存，插件端防缓存、指纹校验、失败重试、休眠兜底补下载。
+- 待真机验证：确认 `X-StudyPanel-Fingerprint` 在 Kindle 上能取到（LuaSocket header 为小写键），以及失败提示文案的显示长度。
 
 ### 6.2 尚未实现（可按用户需求推进）
 1. **家长端 `/admin` 状态自动同步**：目前学生端打卡后，后端数据库已实时更新，但 `/admin` 页面需手动点击「刷新」才会拉取最新状态；后续可增加轻量级 `visibilitychange` + 定时轮询自动刷新，且不干扰正在编辑中的表单。

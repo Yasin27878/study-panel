@@ -4,6 +4,9 @@ kindle-packages/
 # Local AI agent instructions with maintainer IPs, device paths & debugging setup
 .gemini/
 
+# Local agent workspace memory (personal notes, keep out of the public repo)
+.workbuddy/
+
 # Runtime SQLite database and generated data
 server/data/
 nas-server/data/

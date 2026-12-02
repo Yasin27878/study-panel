@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import os
 import sqlite3
 from contextlib import contextmanager
@@ -95,6 +97,53 @@ def _hhmm_to_minutes(hhmm: str) -> int | None:
     if 0 <= h <= 23 and 0 <= m <= 59:
         return h * 60 + m
     return None
+
+
+def state_fingerprint(state: dict[str, Any]) -> str:
+    """Stable short hash of everything the student panel/lockscreen renders.
+
+    The Kindle plugin stores this alongside its cached snapshot and compares it
+    with the ``X-StudyPanel-Fingerprint`` header of the downloaded PNG, so a
+    stale lockscreen (proxy/browser cache, failed download, render race) can be
+    detected instead of silently staying out of sync with the panel page.
+
+    ``server_time`` is intentionally excluded: the footer clock changes every
+    minute while the panel content stays identical.
+    """
+    settings = state.get("settings") or {}
+    stats = state.get("stats") or {}
+    payload = {
+        "date": state.get("date"),
+        "weekday": state.get("weekday"),
+        "tomorrow_weekday": state.get("tomorrow_weekday"),
+        "show_tomorrow": bool(state.get("show_tomorrow_timetable")),
+        "active_title": state.get("active_timetable_title"),
+        "courses": [
+            [
+                c.get("period_order"),
+                c.get("period_label"),
+                c.get("subject"),
+                c.get("note"),
+            ]
+            for c in state.get("active_timetable") or []
+        ],
+        "todos": [
+            [
+                t.get("id"),
+                bool(t.get("done")),
+                t.get("title"),
+                t.get("category"),
+                t.get("time_hint"),
+            ]
+            for t in state.get("todos") or []
+        ],
+        "stats": [stats.get("done"), stats.get("total")],
+        "child_name": settings.get("child_name"),
+        "parent_title": settings.get("parent_title"),
+        "encouragement": settings.get("encouragement"),
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
 
 
 class PlannerDB:

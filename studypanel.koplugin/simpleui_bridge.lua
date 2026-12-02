@@ -49,6 +49,68 @@ local function _getState()
     return plugin and plugin.settings and plugin.settings.cached_state, plugin
 end
 
+-- Identifies everything the three cards render. server_time is deliberately
+-- excluded: a periodic poll that returns identical data must not repaint the
+-- e-ink screen.
+function SimpleUIBridge.stateSignature(state)
+    if type(state) ~= "table" then return "" end
+    local settings = state.settings or {}
+    local stats = state.stats or {}
+    local parts = {
+        tostring(state.date or ""),
+        tostring(state.active_timetable_title or ""),
+        state.show_tomorrow_timetable and "1" or "0",
+        tostring(settings.evening_switch_hour or ""),
+        tostring(settings.parent_title or ""),
+        tostring(settings.encouragement or ""),
+        tostring(settings.encouragement_updated_at or ""),
+        string.format("%d/%d/%d", stats.done or 0, stats.total or 0, stats.percent or 0),
+    }
+    for _i, c in ipairs(state.active_timetable or {}) do
+        parts[#parts + 1] = tostring(c.subject or "") .. "/"
+            .. tostring(c.period_label or "") .. "/" .. tostring(c.note or "")
+    end
+    parts[#parts + 1] = "|"
+    for _i, t in ipairs(state.todos or {}) do
+        parts[#parts + 1] = tostring(t.id or "") .. ":"
+            .. (t.done and "1" or "0") .. ":" .. tostring(t.title or "")
+    end
+    return table.concat(parts, "#")
+end
+
+-- True when the cached snapshot can no longer match what the server would
+-- return now: a new day, the evening timetable switch, or a clock that moved
+-- back before the switch.
+function SimpleUIBridge.isStateStale(state)
+    if type(state) ~= "table" then return true end
+    if state.date ~= os.date("%Y-%m-%d") then return true end
+    local switch_hour = tonumber((state.settings or {}).evening_switch_hour) or 18
+    local hour = tonumber(os.date("%H")) or 0
+    local tomorrow = state.tomorrow_timetable or {}
+    if hour >= switch_hour and #tomorrow > 0 and not state.show_tomorrow_timetable then
+        return true
+    end
+    if hour < switch_hour and state.show_tomorrow_timetable then
+        return true
+    end
+    return false
+end
+
+local function _syncHintText(state)
+    if SimpleUIBridge.isStateStale(state) then
+        return string.format("⚠ 数据为 %s，点此同步", state and state.date or "旧数据")
+    end
+    local t = state and state.server_time
+    return (t and t ~= "") and ("↻ 同步 · 更新于 " .. t) or "↻ 同步最新数据"
+end
+
+local function _syncFromWidget()
+    local plugin = _getPlugin()
+    if plugin and plugin.syncFromWidget then
+        plugin:syncFromWidget()
+    end
+end
+
 local function _suiConfig()
     local ok, cfg = pcall(require, "infra/sui_config")
     return ok and cfg or nil
@@ -236,6 +298,20 @@ local function _finalizeModuleWidget(vg, w, mod_id, ctx, on_card_tap, align)
     return container
 end
 
+-- Signature of the data snapshot each module last rendered. SimpleUI calls
+-- onResume when a parked screen comes back; comparing signatures there keeps
+-- unchanged cards from triggering a full e-ink page rebuild.
+local _last_built_sig = {}
+
+local function _makeOnResume(mod_id)
+    return function(_content, _ctx)
+        local sig = SimpleUIBridge.stateSignature(_getState())
+        local previous = _last_built_sig[mod_id]
+        _last_built_sig[mod_id] = sig
+        return previous ~= nil and previous ~= sig and "rebuild" or false
+    end
+end
+
 local function _buildCommonMenu(mod_id, ctx_menu, content_rows, extra_rows)
     local Config = _suiConfig()
     local pfx = ctx_menu.pfx or "simpleui_hs_"
@@ -317,8 +393,9 @@ local function _buildQuoteWidget(w, ctx)
     local gap = math.max(2, math.floor(Screen:scaleBySize(5) * scale))
 
     local vg = VerticalGroup:new{ align = align }
+    local stale = SimpleUIBridge.isStateStale(state)
     if not state then
-        table.insert(vg, _makeTextRow("\u{f075} 等待同步鼓励语（点击查看或同步）", w, "smallinfofont", title_fs, ink.sub, align))
+        table.insert(vg, _makeTextRow("\u{f075} 等待同步鼓励语（点击同步）", w, "smallinfofont", title_fs, ink.sub, align))
     else
         local settings = state.settings or {}
         local show_header = _getSetting(pfx .. mod_id .. "_show_header", true)
@@ -328,11 +405,18 @@ local function _buildQuoteWidget(w, ctx)
         end
         local enc = settings.encouragement or "今天也要开心看书哦！"
         table.insert(vg, _makeTextRow(enc, w, "smallinfofont", body_fs, ink.blk, align))
+        if stale then
+            table.insert(vg, _makeTextRow(_syncHintText(state), w, "x_smallinfofont", title_fs, ink.sub, align, gap))
+        end
     end
 
     return _finalizeModuleWidget(vg, w, mod_id, ctx, function()
-        local plugin = _getPlugin()
-        if plugin then plugin:showTimetableViewer() end
+        if stale then
+            _syncFromWidget()
+        else
+            local plugin = _getPlugin()
+            if plugin then plugin:showTimetableViewer() end
+        end
     end, align)
 end
 
@@ -355,8 +439,12 @@ local function _makeQuoteModule()
     end
 
     function M.build(w, ctx)
-        return _buildQuoteWidget(w, ctx)
+        local widget = _buildQuoteWidget(w, ctx)
+        _last_built_sig[mod_id] = SimpleUIBridge.stateSignature(_getState())
+        return widget
     end
+
+    M.onResume = _makeOnResume(mod_id)
 
     function M.getHeight(ctx)
         local w = _estimateColWidth(mod_id, ctx)
@@ -401,8 +489,9 @@ local function _buildTimetableWidget(w, ctx)
     local gap = math.max(2, math.floor(Screen:scaleBySize(4) * scale))
 
     local vg = VerticalGroup:new{ align = align }
+    local stale = SimpleUIBridge.isStateStale(state)
     if not state then
-        table.insert(vg, _makeTextRow("\u{f073} 尚未同步课程表（点击查看/同步）", w, "smallinfofont", title_fs, ink.sub, align))
+        table.insert(vg, _makeTextRow("\u{f073} 尚未同步课程表（点击同步）", w, "smallinfofont", title_fs, ink.sub, align))
     else
         local tt_title = state.active_timetable_title or "今日课程表"
         table.insert(vg, _makeTextRow("\u{f073} " .. tt_title, w, "x_smallinfofont", title_fs, ink.sub, align, gap))
@@ -435,11 +524,18 @@ local function _buildTimetableWidget(w, ctx)
                 end
             end
         end
+        if stale then
+            table.insert(vg, _makeTextRow(_syncHintText(state), w, "x_smallinfofont", title_fs, ink.sub, align, gap))
+        end
     end
 
     return _finalizeModuleWidget(vg, w, mod_id, ctx, function()
-        local plugin = _getPlugin()
-        if plugin then plugin:showTimetableViewer() end
+        if stale then
+            _syncFromWidget()
+        else
+            local plugin = _getPlugin()
+            if plugin then plugin:showTimetableViewer() end
+        end
     end, align)
 end
 
@@ -464,8 +560,12 @@ local function _makeTimetableModule()
     end
 
     function M.build(w, ctx)
-        return _buildTimetableWidget(w, ctx)
+        local widget = _buildTimetableWidget(w, ctx)
+        _last_built_sig[mod_id] = SimpleUIBridge.stateSignature(_getState())
+        return widget
     end
+
+    M.onResume = _makeOnResume(mod_id)
 
     function M.getHeight(ctx)
         local w = _estimateColWidth(mod_id, ctx)
@@ -528,6 +628,7 @@ local function _buildTodosWidget(w, ctx)
     local direct_toggle = _getSetting(pfx .. mod_id .. "_direct_toggle", true)
 
     local vg = VerticalGroup:new{ align = align }
+    local stale = SimpleUIBridge.isStateStale(state)
     if not state then
         table.insert(vg, _makeTextRow("\u{f046} 尚未同步今日待办（点此设置或同步）", w, "smallinfofont", body_fs, ink.sub, align))
     else
@@ -587,6 +688,9 @@ local function _buildTodosWidget(w, ctx)
         local hint_text = string.format("进度 %d/%d (%d%%) · %s",
             stats.done or 0, stats.total or 0, stats.percent or 0,
             direct_toggle and "点条目打卡 / 点此看全部" or "点击卡片打开面板")
+        if stale then
+            hint_text = string.format("⚠ 数据为 %s · ", state.date or "旧数据") .. hint_text
+        end
         local footer = _makeTextRow(hint_text, w, "x_smallinfofont", title_fs, ink.sub, align)
         if direct_toggle then
             footer = _makeTapBox(footer, w, function()
@@ -595,6 +699,14 @@ local function _buildTodosWidget(w, ctx)
             end, "TapStudyTodoFooter")
         end
         table.insert(vg, footer)
+
+        -- Only on the direct-toggle layout: the parent card then has no tap
+        -- handler, so this nested tap box receives the gesture itself.
+        if direct_toggle then
+            table.insert(vg, _makeTapBox(
+                _makeTextRow(_syncHintText(state), w, "x_smallinfofont", title_fs, ink.sub, align),
+                w, _syncFromWidget, "TapStudyTodoSync"))
+        end
     end
 
     local card_tap = (not direct_toggle or not state) and function()
@@ -626,8 +738,12 @@ local function _makeTodosModule()
     end
 
     function M.build(w, ctx)
-        return _buildTodosWidget(w, ctx)
+        local widget = _buildTodosWidget(w, ctx)
+        _last_built_sig[mod_id] = SimpleUIBridge.stateSignature(_getState())
+        return widget
     end
+
+    M.onResume = _makeOnResume(mod_id)
 
     function M.getHeight(ctx)
         local w = _estimateColWidth(mod_id, ctx)
@@ -739,14 +855,36 @@ function SimpleUIBridge.register(plugin_getter)
     end
 end
 
+function SimpleUIBridge.isScreenVisible()
+    if not SimpleUIBridge._registered then return false end
+    local SE = package.loaded["engines/sui_screen_engine"]
+    if not (SE and SE.visibleScreenIds) then return false end
+    local ok, ids = pcall(SE.visibleScreenIds)
+    return ok and type(ids) == "table" and #ids > 0
+end
+
 function SimpleUIBridge.refresh()
-    if not SimpleUIBridge._registered then return end
-    pcall(function()
-        local SE = package.loaded["engines/sui_screen_engine"]
-        if SE and SE.refreshAllLiveImmediate then
-            SE.refreshAllLiveImmediate(false)
+    if not SimpleUIBridge._registered then return false end
+    local refreshed = false
+
+    local SE = package.loaded["engines/sui_screen_engine"]
+    if SE then
+        if SE.refreshAllLiveImmediate then
+            refreshed = pcall(SE.refreshAllLiveImmediate, false)
+        elseif SE.refreshScreen then
+            local ids = { "hs" }
+            if SE.visibleScreenIds then
+                local ok, visible = pcall(SE.visibleScreenIds)
+                if ok and type(visible) == "table" and #visible > 0 then ids = visible end
+            end
+            for _i, id in ipairs(ids) do
+                refreshed = pcall(SE.refreshScreen, id, false) or refreshed
+            end
+        elseif SE.refresh then
+            refreshed = pcall(SE.refresh, false)
         end
-    end)
+    end
+
     pcall(function()
         local QA = package.loaded["features/sui_quickactions"]
         local FM = package.loaded["apps/filemanager/filemanager"]
@@ -755,6 +893,11 @@ function SimpleUIBridge.refresh()
             sui:_rebuildAllNavbars()
         end
     end)
+
+    if not refreshed then
+        logger.warn("StudyPanel: SimpleUI refresh unavailable (screen engine API changed?)")
+    end
+    return refreshed
 end
 
 return SimpleUIBridge

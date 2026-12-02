@@ -38,12 +38,15 @@ local StudyPanel = WidgetContainer:extend{
     last_global_sync_ts = 0,
     shown_reminder_ids = {},
     active_instance = nil,
+    auto_sync_fail_until = 0,
+    auto_sync_fail_count = 0,
 }
 
 local DEFAULT_SETTINGS = {
     server_url = "",
     device_token = "",
     auto_sync = true,
+    refresh_minutes = 2,
     rest_minutes = nil, -- nil = follow server setting; 0 = off; >0 = custom minutes
     cached_state = nil,
     pending_toggles = {},
@@ -206,6 +209,9 @@ function StudyPanel:init()
     self.silent_sync_cb = function()
         self:silentSync(false)
     end
+    self.auto_refresh_cb = function()
+        self:autoRefreshTick()
+    end
 
     if self.ui.document then
         self:scheduleRestTimer()
@@ -214,11 +220,13 @@ function StudyPanel:init()
     if self.settings.auto_sync and self.settings.server_url ~= "" then
         UIManager:scheduleIn(2, self.silent_sync_cb)
     end
+    self:scheduleAutoRefresh()
 end
 
 function StudyPanel:onCloseWidget()
     UIManager:unschedule(self.rest_timer_cb)
     UIManager:unschedule(self.silent_sync_cb)
+    UIManager:unschedule(self.auto_refresh_cb)
     self.active_menu = nil
     if StudyPanel.active_instance == self then
         StudyPanel.active_instance = nil
@@ -369,7 +377,7 @@ function StudyPanel:flushOfflineQueues()
     end
 end
 
-function StudyPanel:syncAll(interactive, refresh_lockscreen)
+function StudyPanel:syncAll(interactive, refresh_lockscreen, block_timeout, total_timeout)
     if not self.settings.server_url or self.settings.server_url == "" then
         if interactive then
             UIManager:show(InfoMessage:new{
@@ -378,10 +386,16 @@ function StudyPanel:syncAll(interactive, refresh_lockscreen)
         end
         return false
     end
+    if self._sync_in_flight then
+        return false
+    end
+    self._sync_in_flight = true
 
     self:flushOfflineQueues()
-    local ok, data_or_err = self:httpJson("GET", "/api/state", nil, 3, 6)
+    local ok, data_or_err = self:httpJson("GET", "/api/state", nil,
+        block_timeout or 3, total_timeout or 6)
     if not ok then
+        self._sync_in_flight = false
         logger.warn("StudyPanel: sync failed:", data_or_err)
         if interactive then
             UIManager:show(InfoMessage:new{
@@ -391,7 +405,9 @@ function StudyPanel:syncAll(interactive, refresh_lockscreen)
         end
         return false
     end
+    self._sync_in_flight = false
 
+    local previous_sig = SimpleUIBridge.stateSignature(self.settings.cached_state)
     self.settings.cached_state = data_or_err
     self:saveSettings()
     StudyPanel.last_global_sync_ts = os.time()
@@ -410,7 +426,11 @@ function StudyPanel:syncAll(interactive, refresh_lockscreen)
     if self.active_menu then
         self:refreshTaskMenu(self.active_menu)
     end
-    SimpleUIBridge.refresh()
+
+    -- A background poll that returned identical data must not repaint e-ink.
+    if interactive or SimpleUIBridge.stateSignature(data_or_err) ~= previous_sig then
+        SimpleUIBridge.refresh()
+    end
     return true
 end
 
@@ -447,6 +467,101 @@ function StudyPanel:manualSync()
             })
         end
     end)
+end
+
+-- --- Widget Data Freshness ---
+
+local AUTO_REFRESH_TICK_SECONDS = 60
+
+function StudyPanel:scheduleAutoRefresh()
+    if self.auto_refresh_cb then
+        UIManager:unschedule(self.auto_refresh_cb)
+    end
+    if not self.settings or not self.settings.auto_sync then return end
+    if self.settings.server_url == "" then return end
+    if (tonumber(self.settings.refresh_minutes) or 2) <= 0 then return end
+    -- Reader instances have nothing to repaint and must not poll while reading.
+    if self.ui and self.ui.document then return end
+    UIManager:scheduleIn(AUTO_REFRESH_TICK_SECONDS, self.auto_refresh_cb)
+end
+
+function StudyPanel:autoRefreshTick()
+    -- Reschedule first so a failed request can never stop the loop.
+    self:scheduleAutoRefresh()
+    if not self.settings or not self.settings.auto_sync or self.settings.server_url == "" then
+        return
+    end
+    if self.ui and self.ui.document then return end
+    local RUI = package.loaded["apps/reader/readerui"]
+    if RUI and RUI.instance then return end
+    -- Only poll while SimpleUI is actually showing widgets; no Wi-Fi wake-ups.
+    if not SimpleUIBridge.isScreenVisible() then return end
+
+    local state = self.settings.cached_state
+    local stale = SimpleUIBridge.isStateStale(state)
+    local pending = #(self.settings.pending_toggles or {}) + #(self.settings.pending_acks or {})
+
+    if not NetworkMgr:isConnected() then
+        -- Repaint once on going stale so the cards can show the stale hint.
+        local today = os.date("%Y-%m-%d")
+        if stale and self._stale_hint_date ~= today then
+            self._stale_hint_date = today
+            SimpleUIBridge.refresh()
+        end
+        return
+    end
+
+    local now = os.time()
+    if now < (StudyPanel.auto_sync_fail_until or 0) then return end
+    if self._sync_in_flight then return end
+
+    local interval = math.max(1, tonumber(self.settings.refresh_minutes) or 2) * 60
+    local due = (now - (StudyPanel.last_global_sync_ts or 0)) >= interval
+    if not (stale or pending > 0 or due) then return end
+
+    local ok = self:syncAll(false, false, 1.5, 3)
+    if ok then
+        StudyPanel.auto_sync_fail_count = 0
+        StudyPanel.auto_sync_fail_until = 0
+        self._stale_hint_date = nil
+    else
+        -- Back off up to 10 minutes so an unreachable server cannot block the
+        -- UI for the request timeout on every tick.
+        local fails = math.min((StudyPanel.auto_sync_fail_count or 0) + 1, 4)
+        StudyPanel.auto_sync_fail_count = fails
+        StudyPanel.auto_sync_fail_until = now + math.min(600, 60 * (2 ^ fails))
+    end
+end
+
+function StudyPanel:syncFromWidget()
+    if self.settings.server_url == "" then
+        self:promptServerUrl()
+        return
+    end
+    if not NetworkMgr:isConnected() then
+        UIManager:show(InfoMessage:new{
+            text = _("未连接 Wi-Fi，已保留本地数据；联网后会自动同步。"),
+            timeout = 3,
+        })
+        return
+    end
+    local wait_msg = InfoMessage:new{ text = _("正在同步 Study Panel 数据…") }
+    UIManager:show(wait_msg)
+    UIManager:forceRePaint()
+    local ok = self:syncAll(true, false, 2, 4)
+    UIManager:close(wait_msg)
+    if ok then
+        local stats = self.settings.cached_state and self.settings.cached_state.stats or {}
+        UIManager:show(InfoMessage:new{
+            text = string.format("已同步：今日完成 %d / %d 项任务。", stats.done or 0, stats.total or 0),
+            timeout = 2,
+        })
+    else
+        UIManager:show(InfoMessage:new{
+            text = _("同步失败，请检查 Wi-Fi 或服务器地址。"),
+            timeout = 3,
+        })
+    end
 end
 
 -- --- Reminders & Eye-Rest Timer ---
@@ -530,6 +645,7 @@ function StudyPanel:onRestTimerExpired()
 end
 
 function StudyPanel:onResume()
+    StudyPanel.active_instance = self
     if self.ui.document then
         self:scheduleRestTimer()
     end
@@ -537,10 +653,12 @@ function StudyPanel:onResume()
         UIManager:unschedule(self.silent_sync_cb)
         UIManager:scheduleIn(1.5, self.silent_sync_cb)
     end
+    self:scheduleAutoRefresh()
 end
 
 function StudyPanel:onSuspend()
     UIManager:unschedule(self.rest_timer_cb)
+    UIManager:unschedule(self.auto_refresh_cb)
     if self.settings.auto_sync and self.settings.server_url ~= "" and NetworkMgr:isConnected() then
         local now = os.time()
         if (now - StudyPanel.last_global_sync_ts) > 60 then
@@ -552,10 +670,13 @@ function StudyPanel:onSuspend()
 end
 
 function StudyPanel:onNetworkConnected()
+    StudyPanel.auto_sync_fail_until = 0
+    StudyPanel.auto_sync_fail_count = 0
     if self.settings.auto_sync and self.settings.server_url ~= "" then
         UIManager:unschedule(self.silent_sync_cb)
         UIManager:scheduleIn(1, self.silent_sync_cb)
     end
+    self:scheduleAutoRefresh()
 end
 
 -- --- Interactive UI: Task Menu & Timetable Viewer ---
@@ -930,7 +1051,68 @@ function StudyPanel:addToMainMenu(menu_items)
                         callback = function()
                             self.settings.auto_sync = not self.settings.auto_sync
                             self:saveSettings()
+                            self:scheduleAutoRefresh()
                         end,
+                    },
+                    {
+                        text_func = function()
+                            local mins = tonumber(self.settings.refresh_minutes) or 2
+                            return mins > 0
+                                and string.format("小组件自动刷新（每 %d 分钟）", mins)
+                                or "小组件自动刷新（已关闭）"
+                        end,
+                        sub_item_table = {
+                            {
+                                text = _("关闭（仅手动同步）"),
+                                checked_func = function() return (tonumber(self.settings.refresh_minutes) or 2) <= 0 end,
+                                radio = true,
+                                callback = function()
+                                    self.settings.refresh_minutes = 0
+                                    self:saveSettings()
+                                    self:scheduleAutoRefresh()
+                                end,
+                            },
+                            {
+                                text = _("每 1 分钟"),
+                                checked_func = function() return tonumber(self.settings.refresh_minutes) == 1 end,
+                                radio = true,
+                                callback = function()
+                                    self.settings.refresh_minutes = 1
+                                    self:saveSettings()
+                                    self:scheduleAutoRefresh()
+                                end,
+                            },
+                            {
+                                text = _("每 2 分钟（推荐）"),
+                                checked_func = function() return tonumber(self.settings.refresh_minutes) == 2 end,
+                                radio = true,
+                                callback = function()
+                                    self.settings.refresh_minutes = 2
+                                    self:saveSettings()
+                                    self:scheduleAutoRefresh()
+                                end,
+                            },
+                            {
+                                text = _("每 5 分钟"),
+                                checked_func = function() return tonumber(self.settings.refresh_minutes) == 5 end,
+                                radio = true,
+                                callback = function()
+                                    self.settings.refresh_minutes = 5
+                                    self:saveSettings()
+                                    self:scheduleAutoRefresh()
+                                end,
+                            },
+                            {
+                                text = _("每 10 分钟"),
+                                checked_func = function() return tonumber(self.settings.refresh_minutes) == 10 end,
+                                radio = true,
+                                callback = function()
+                                    self.settings.refresh_minutes = 10
+                                    self:saveSettings()
+                                    self:scheduleAutoRefresh()
+                                end,
+                            },
+                        },
                     },
                     {
                         text_func = function()

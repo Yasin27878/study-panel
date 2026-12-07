@@ -1,7 +1,7 @@
 --[[--
-Study Panel plugin for KOReader (Kindle Paperwhite 3).
+StudyPanel plugin for KOReader (Kindle Paperwhite 3).
 Syncs timetable, daily todos, parent encouragement, reminders, and lockscreen PNG
-with the self-hosted Study Panel backend service.
+with the self-hosted StudyPanel backend service.
 --]]--
 
 local ConfirmBox = require("ui/widget/confirmbox")
@@ -186,13 +186,13 @@ function StudyPanel:onDispatcherRegisterActions()
     Dispatcher:registerAction("studypanel_open_tasks", {
         category = "none",
         event = "StudyPanelOpenTasks",
-        title = _("Study Panel：打开面板"),
+        title = _("StudyPanel：打开面板"),
         general = true,
     })
     Dispatcher:registerAction("studypanel_sync", {
         category = "none",
         event = "StudyPanelSyncNow",
-        title = _("Study Panel：立即同步"),
+        title = _("StudyPanel：立即同步"),
         general = true,
     })
 end
@@ -491,7 +491,7 @@ function StudyPanel:syncAll(interactive, refresh_lockscreen, block_timeout, tota
     if not self.settings.server_url or self.settings.server_url == "" then
         if interactive then
             UIManager:show(InfoMessage:new{
-                text = _("请先在「设置 -> 服务器地址」中填写 Study Panel 服务地址（例如 http://192.168.1.10:8686）。"),
+                text = _("请先在「设置 -> 服务器地址」中填写 StudyPanel 服务地址（例如 http://192.168.1.10:8686）。"),
             })
         end
         return false
@@ -599,7 +599,7 @@ function StudyPanel:manualSync()
         return
     end
     NetworkMgr:runWhenConnected(function()
-        local wait_msg = InfoMessage:new{ text = _("正在同步 Study Panel 数据与锁屏…") }
+        local wait_msg = InfoMessage:new{ text = _("正在同步 StudyPanel 数据与锁屏…") }
         UIManager:show(wait_msg)
         UIManager:forceRePaint()
         local ok, lockscreen_ok, lockscreen_err = self:syncAll(true, true)
@@ -706,7 +706,7 @@ function StudyPanel:syncFromWidget()
         })
         return
     end
-    local wait_msg = InfoMessage:new{ text = _("正在同步 Study Panel 数据…") }
+    local wait_msg = InfoMessage:new{ text = _("正在同步 StudyPanel 数据…") }
     UIManager:show(wait_msg)
     UIManager:forceRePaint()
     -- The widget sync is user-initiated, so the sleep screen is refreshed too:
@@ -982,7 +982,7 @@ function StudyPanel:buildTaskMenuItems()
             text = _("设置服务器地址"),
             action_type = "config_url",
         })
-        return items, _("Study Panel"), _("未连接同步")
+        return items, _("StudyPanel"), _("未连接同步")
     end
 
     local settings = state.settings or {}
@@ -1161,7 +1161,7 @@ function StudyPanel:promptServerUrl()
         title = _("设置服务器地址"),
         input = self.settings.server_url ~= "" and self.settings.server_url or "http://192.168.1.10:8686",
         input_hint = "http://你的服务器IP:8686",
-        description = _("填写 Study Panel 服务的访问地址（如 http://192.168.1.10:8686，不加末尾斜杠）。"),
+        description = _("填写 StudyPanel 服务的访问地址（如 http://192.168.1.10:8686，不加末尾斜杠）。"),
         buttons = {
             {
                 {
@@ -1221,7 +1221,7 @@ end
 
 function StudyPanel:addToMainMenu(menu_items)
     menu_items.studypanel = {
-        text = _("Study Panel"),
+        text = _("StudyPanel"),
         sorting_hint = "tools",
         sub_item_table = {
             {

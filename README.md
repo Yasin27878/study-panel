@@ -144,7 +144,7 @@ cd server
 
 #### 2. 安装 `studypanel.koplugin`
 1. 若设备正运行 KOReader，请先退出 KOReader（`≡ → 退出`），否则 USB 挂载会被暂停导致电脑识别不到磁盘。
-2. 用数据线将设备连接至电脑，将本仓库的 [`studypanel.koplugin`](studypanel.koplugin/) 整个目录复制到设备的：
+2. 用数据线将设备连接至电脑，从本仓库右侧 **Releases** 下载最新的 `studypanel.koplugin-*.zip` 并解压（或直接复制源码中的 [`studypanel.koplugin`](studypanel.koplugin/) 目录），将整个文件夹放入设备的：
    ```text
    /koreader/plugins/studypanel.koplugin
    ```

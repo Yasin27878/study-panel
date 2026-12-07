@@ -6,6 +6,7 @@ on:
       - main
       - master
     tags:
+      - "[0-9]*.[0-9]*.[0-9]*"
       - "v*"
   pull_request:
     branches:
@@ -78,7 +79,6 @@ jobs:
             latest=auto
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' }}
 
       - name: Build and push multi-arch image (amd64 + arm64)
@@ -121,3 +121,58 @@ jobs:
         if: steps.dh_desc.outcome == 'failure'
         run: |
           echo "::warning::Docker Hub Overview sync returned 403/error. Ensure DOCKERHUB_TOKEN has Read, Write, Delete permissions."
+
+  github-release:
+    needs:
+      - test
+      - build-and-push
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package studypanel.koplugin zip
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          zip -r "dist/studypanel.koplugin-${TAG}.zip" studypanel.koplugin -x "*.DS_Store" "__MACOSX/*"
+          (cd dist && sha256sum "studypanel.koplugin-${TAG}.zip" > SHA256SUMS.txt)
+
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          tag = os.environ["TAG"]
+          ver = tag.lstrip("v")
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          m = re.search(rf"^## \[v?{re.escape(ver)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.S | re.M)
+          body = m.group(1).strip() if m else f"Release {tag}."
+          body = re.sub(r"\n+---\s*$", "", body).strip()
+          footer = (
+              "\n\n---\n\n"
+              "### 下载与部署\n"
+              f"- **KOReader 插件包**：下载下方 `studypanel.koplugin-{tag}.zip`，解压后将 `studypanel.koplugin` 文件夹复制到设备 `/koreader/plugins/` 目录。\n"
+              f"- **Docker 服务端镜像**：同步发布标签 `{ver}` 与 `latest`。\n"
+          )
+          open("/tmp/release-notes.md", "w", encoding="utf-8").write(body + footer)
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" --title "Study Panel ${TAG}" --notes-file /tmp/release-notes.md
+            gh release upload "${TAG}" "dist/studypanel.koplugin-${TAG}.zip" dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${TAG}" "dist/studypanel.koplugin-${TAG}.zip" dist/SHA256SUMS.txt \
+              --title "Study Panel ${TAG}" \
+              --notes-file /tmp/release-notes.md
+          fi

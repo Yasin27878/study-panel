@@ -123,7 +123,7 @@ class PinLoginRequest(BaseModel):
 
 
 def create_app(db_path: str | Path | None = None) -> FastAPI:
-    app = FastAPI(title="Study Panel", version="0.1.7")
+    app = FastAPI(title="Study Panel", version="0.1.8")
     db = PlannerDB(db_path=db_path)
     lockscreen_cache: dict[str, bytes] = {}
 

@@ -6,6 +6,7 @@ with the self-hosted StudyPanel backend service.
 
 local ConfirmBox = require("ui/widget/confirmbox")
 local DataStorage = require("datastorage")
+local Device = require("device")
 local Dispatcher = require("dispatcher")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
@@ -317,12 +318,20 @@ end
 
 function StudyPanel:lockscreenUrl(version)
     local base = self.settings.server_url .. "/api/lockscreen.png"
-    if version and version ~= "" then
-        return base .. "?v=" .. tostring(version)
+    local v = (version and version ~= "") and tostring(version) or tostring(os.time())
+    local qs = "?v=" .. v
+    local screen = Device and Device.screen
+    if screen and screen.getWidth and screen.getHeight then
+        local sw = tonumber(screen:getWidth()) or 0
+        local sh = tonumber(screen:getHeight()) or 0
+        if sw > 0 and sh > 0 then
+            -- Always request portrait lockscreen matching the physical Kindle panel.
+            local pw = math.min(sw, sh)
+            local ph = math.max(sw, sh)
+            qs = qs .. "&w=" .. tostring(pw) .. "&h=" .. tostring(ph)
+        end
     end
-    -- No fingerprint known: fall back to a timestamp so an intermediate cache
-    -- (reverse proxy / NAS web gateway) can never answer with an old panel.
-    return base .. "?v=" .. tostring(os.time())
+    return base .. qs
 end
 
 -- Replace `final_path` with `tmp_path` without ever leaving the device without

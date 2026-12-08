@@ -488,8 +488,18 @@
 
       <div class="card">
         <div class="card-head">
-          <h2 class="card-title">锁屏看板实时预览 (1072×1448)</h2>
-          <button class="btn btn-primary btn-sm" onclick="reloadLockscreen()">刷新预览</button>
+          <h2 class="card-title">锁屏看板实时预览</h2>
+          <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+            <select id="previewRes" style="width:auto;min-width:190px;padding:6px 10px;font-size:13px;" onchange="onPreviewResChange()">
+              <option value="1072x1448">PW3 / PW4 / Voyage / 11 (1072×1448)</option>
+              <option value="600x800">Kindle 基础版 7/8/10 (600×800)</option>
+              <option value="758x1024">Kindle PW1 / PW2 (758×1024)</option>
+              <option value="1236x1648">Kindle PW5 / SE 6.8" (1236×1648)</option>
+              <option value="1264x1680">Kindle Oasis 2/3 / PW6 7" (1264×1680)</option>
+              <option value="1860x2480">Kindle Scribe 10.2" (1860×2480)</option>
+            </select>
+            <button class="btn btn-primary btn-sm" onclick="reloadLockscreen()">刷新预览</button>
+          </div>
         </div>
         <div class="preview-box">
           <img id="lockscreenPreview" class="preview-img" src="/api/lockscreen.png" alt="锁屏看板预览" />
@@ -554,9 +564,23 @@
       if (name === "preview") reloadLockscreen();
     }
 
+    function onPreviewResChange() {
+      const sel = document.getElementById("previewRes");
+      if (sel) localStorage.setItem("study_panel_preview_res", sel.value);
+      reloadLockscreen();
+    }
+
     function reloadLockscreen() {
       const img = document.getElementById("lockscreenPreview");
-      img.src = "/api/lockscreen.png?t=" + Date.now();
+      const sel = document.getElementById("previewRes");
+      const saved = localStorage.getItem("study_panel_preview_res");
+      if (sel && saved && sel.value !== saved && !sel.dataset.inited) {
+        sel.value = saved;
+      }
+      if (sel) sel.dataset.inited = "1";
+      const val = (sel && sel.value) || "1072x1448";
+      const [w, h] = val.split("x");
+      img.src = `/api/lockscreen.png?w=${encodeURIComponent(w)}&h=${encodeURIComponent(h)}&t=${Date.now()}`;
     }
 
     function esc(s) {

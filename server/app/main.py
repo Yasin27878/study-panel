@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .db import PlannerDB, state_fingerprint
-from .renderer import render_lockscreen
+from .renderer import normalize_dimensions, render_lockscreen
 from .vision import VisionError, parse_timetable_image, parse_timetable_text
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -21,7 +21,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 # page, so every lockscreen byte stream is tagged with the fingerprint of the
 # exact state snapshot that produced it. Rendered PNGs are memoized per
 # (fingerprint, HH:MM) to keep repeated downloads cheap on small NAS hardware.
-LOCKSCREEN_CACHE_MAX_ENTRIES = 6
+LOCKSCREEN_CACHE_MAX_ENTRIES = 12
 
 
 class SettingsUpdate(BaseModel):
@@ -123,21 +123,26 @@ class PinLoginRequest(BaseModel):
 
 
 def create_app(db_path: str | Path | None = None) -> FastAPI:
-    app = FastAPI(title="Study Panel", version="0.1.8")
+    app = FastAPI(title="Study Panel", version="0.1.9")
     db = PlannerDB(db_path=db_path)
     lockscreen_cache: dict[str, bytes] = {}
 
-    def _render_lockscreen_cached(state: dict[str, Any]) -> tuple[str, bytes]:
+    def _render_lockscreen_cached(
+        state: dict[str, Any],
+        width: int | None = None,
+        height: int | None = None,
+    ) -> tuple[str, int, int, bytes]:
         fingerprint = state_fingerprint(state)
-        cache_key = f"{fingerprint}@{state.get('server_time', '')}"
+        w, h = normalize_dimensions(width, height)
+        cache_key = f"{fingerprint}:{w}x{h}@{state.get('server_time', '')}"
         cached = lockscreen_cache.get(cache_key)
         if cached is not None:
-            return fingerprint, cached
-        png_bytes = render_lockscreen(state)
+            return fingerprint, w, h, cached
+        png_bytes = render_lockscreen(state, width=w, height=h)
         if len(lockscreen_cache) >= LOCKSCREEN_CACHE_MAX_ENTRIES:
             lockscreen_cache.clear()
         lockscreen_cache[cache_key] = png_bytes
-        return fingerprint, png_bytes
+        return fingerprint, w, h, png_bytes
 
     def _admin_pin() -> str:
         return (os.environ.get("ADMIN_PIN") or "").strip()
@@ -200,20 +205,21 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         return {**state, "fingerprint": fingerprint}
 
     @app.get("/api/lockscreen.png", dependencies=[Depends(require_device_or_admin)])
-    def get_lockscreen(v: str = "") -> Response:
+    def get_lockscreen(v: str = "", w: int | None = None, h: int | None = None) -> Response:
         # `v` is a client-side cache buster (state fingerprint or timestamp);
-        # it only exists to defeat intermediate image caches.
+        # `w` and `h` allow any Kindle / E-Ink reader to request its native resolution.
         del v
         state = db.get_state()
-        fingerprint, png_bytes = _render_lockscreen_cached(state)
+        fingerprint, width, height, png_bytes = _render_lockscreen_cached(state, width=w, height=h)
         return Response(
             content=png_bytes,
             media_type="image/png",
             headers={
                 "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
                 "Pragma": "no-cache",
-                "ETag": f'"{fingerprint}"',
+                "ETag": f'"{fingerprint}-{width}x{height}"',
                 "X-StudyPanel-Fingerprint": fingerprint,
+                "X-StudyPanel-Resolution": f"{width}x{height}",
                 "X-StudyPanel-Rendered-At": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
             },
         )

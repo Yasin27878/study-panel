@@ -132,6 +132,33 @@ def test_admin_pin_and_device_token(tmp_path: Path, monkeypatch) -> None:
     assert client.get("/api/lockscreen.png?token=kindle-secret").status_code == 200
 
 
+def test_lockscreen_multi_kindle_resolutions(tmp_path: Path) -> None:
+    """Common Kindle screen resolutions render crisply at exact requested size."""
+    app = create_app(db_path=tmp_path / "res.db")
+    client = TestClient(app)
+    client.post("/api/todos", json={"title": "完成数学练习册", "category": "作业", "time_hint": "19:30"})
+
+    for w, h in [
+        (600, 800),     # Kindle Basic 7/8/10
+        (758, 1024),    # Kindle PW1/PW2
+        (1072, 1448),   # Kindle PW3/PW4/Voyage/11
+        (1236, 1648),   # Kindle PW5/SE
+        (1264, 1680),   # Kindle Oasis 2/3 / PW6
+        (1860, 2480),   # Kindle Scribe
+    ]:
+        res = client.get(f"/api/lockscreen.png?w={w}&h={h}")
+        assert res.status_code == 200
+        assert res.headers["x-studypanel-resolution"] == f"{w}x{h}"
+        img = Image.open(BytesIO(res.content))
+        assert img.size == (w, h)
+        assert img.mode == "L"
+
+    # Out-of-range values are safely clamped instead of failing or OOMing.
+    clamped = client.get("/api/lockscreen.png?w=100&h=99999")
+    assert clamped.status_code == 200
+    assert Image.open(BytesIO(clamped.content)).size == (480, 3200)
+
+
 def test_timetable_text_parse_and_bulk_import(tmp_path: Path, monkeypatch) -> None:
     app = create_app(db_path=tmp_path / "tt.db")
     client = TestClient(app)

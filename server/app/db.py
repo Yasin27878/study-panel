@@ -27,7 +27,12 @@ DEFAULT_SETTINGS = {
     "encouragement": "今天也要开开心心看书、按时完成小目标哦，爸爸妈妈为你加油！",
     "evening_switch_hour": "18",
     "rest_reminder_minutes": "30",
+    "pomodoro_focus_minutes": "25",
+    "pomodoro_break_minutes": "5",
+    "lockscreen_theme": "classic",
 }
+
+VALID_LOCKSCREEN_THEMES = ("classic", "newspaper", "notebook", "focus", "dark")
 
 STARTER_ENCOURAGEMENTS = [
     "今天也要开开心心看书、按时完成小目标哦，爸爸妈妈为你加油！",
@@ -138,9 +143,14 @@ def state_fingerprint(state: dict[str, Any]) -> str:
             for t in state.get("todos") or []
         ],
         "stats": [stats.get("done"), stats.get("total")],
+        "pomodoro": [
+            (state.get("pomodoro") or {}).get("today_count", 0),
+            (state.get("pomodoro") or {}).get("today_minutes", 0),
+        ],
         "child_name": settings.get("child_name"),
         "parent_title": settings.get("parent_title"),
         "encouragement": settings.get("encouragement"),
+        "lockscreen_theme": settings.get("lockscreen_theme", "classic"),
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:16]
@@ -250,6 +260,16 @@ class PlannerDB:
                     acked_at TEXT,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE TABLE IF NOT EXISTS pomodoro_sessions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    session_date TEXT NOT NULL,
+                    minutes INTEGER NOT NULL,
+                    task_title TEXT NOT NULL DEFAULT '',
+                    completed_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_pomodoro_date ON pomodoro_sessions(session_date);
                 """
             )
 
@@ -363,6 +383,11 @@ class PlannerDB:
             "encouragement_updated_at": raw.get("encouragement_updated_at", ""),
             "evening_switch_hour": int(raw.get("evening_switch_hour", "18") or 18),
             "rest_reminder_minutes": int(raw.get("rest_reminder_minutes", "30") or 30),
+            "pomodoro_focus_minutes": int(raw.get("pomodoro_focus_minutes", "25") or 25),
+            "pomodoro_break_minutes": int(raw.get("pomodoro_break_minutes", "5") or 5),
+            "lockscreen_theme": raw.get("lockscreen_theme", "classic")
+            if raw.get("lockscreen_theme", "classic") in VALID_LOCKSCREEN_THEMES
+            else "classic",
         }
 
     def get_vision_config(self) -> dict[str, Any]:
@@ -433,6 +458,9 @@ class PlannerDB:
             "encouragement",
             "evening_switch_hour",
             "rest_reminder_minutes",
+            "pomodoro_focus_minutes",
+            "pomodoro_break_minutes",
+            "lockscreen_theme",
         }
         now_iso = datetime.now().isoformat(timespec="seconds")
         with self._conn() as conn:
@@ -443,6 +471,13 @@ class PlannerDB:
                     val = str(max(0, min(24, int(val))))
                 elif key == "rest_reminder_minutes":
                     val = str(max(0, min(180, int(val))))
+                elif key == "pomodoro_focus_minutes":
+                    val = str(max(5, min(120, int(val))))
+                elif key == "pomodoro_break_minutes":
+                    val = str(max(1, min(60, int(val))))
+                elif key == "lockscreen_theme":
+                    cand = str(val).strip().lower()
+                    val = cand if cand in VALID_LOCKSCREEN_THEMES else "classic"
                 else:
                     val = str(val).strip()
                 conn.execute(
@@ -506,9 +541,21 @@ class PlannerDB:
                     (today_str, hhmm),
                 ).fetchall()
             ]
+            pomo_row = conn.execute(
+                """
+                SELECT COUNT(*) AS cnt, COALESCE(SUM(minutes), 0) AS total_mins
+                FROM pomodoro_sessions
+                WHERE session_date = ?
+                """,
+                (today_str,),
+            ).fetchone()
 
         evening_switch_hour = int(raw_settings.get("evening_switch_hour", "18") or 18)
         rest_reminder_minutes = int(raw_settings.get("rest_reminder_minutes", "30") or 30)
+        pomodoro_focus_minutes = int(raw_settings.get("pomodoro_focus_minutes", "25") or 25)
+        pomodoro_break_minutes = int(raw_settings.get("pomodoro_break_minutes", "5") or 5)
+        raw_theme = raw_settings.get("lockscreen_theme", "classic")
+        lockscreen_theme = raw_theme if raw_theme in VALID_LOCKSCREEN_THEMES else "classic"
         show_tomorrow = now.hour >= evening_switch_hour and len(tomorrow_courses) > 0
 
         total = len(todos)
@@ -529,6 +576,9 @@ class PlannerDB:
                 "encouragement_updated_at": raw_settings.get("encouragement_updated_at", ""),
                 "evening_switch_hour": evening_switch_hour,
                 "rest_reminder_minutes": rest_reminder_minutes,
+                "pomodoro_focus_minutes": pomodoro_focus_minutes,
+                "pomodoro_break_minutes": pomodoro_break_minutes,
+                "lockscreen_theme": lockscreen_theme,
             },
             "today_timetable": today_courses,
             "tomorrow_timetable": tomorrow_courses,
@@ -544,6 +594,10 @@ class PlannerDB:
                 "total": total,
                 "done": done_count,
                 "percent": percent,
+            },
+            "pomodoro": {
+                "today_count": int(pomo_row["cnt"] or 0),
+                "today_minutes": int(pomo_row["total_mins"] or 0),
             },
             "pending_reminders": pending_reminders,
         }
@@ -845,3 +899,89 @@ class PlannerDB:
         with self._conn() as conn:
             cur = conn.execute("DELETE FROM reminder_rules WHERE id = ?", (rule_id,))
             return cur.rowcount > 0
+
+    # --- Pomodoro & Offline Batch Sync ---
+    def record_pomodoro(
+        self,
+        minutes: int,
+        task_title: str = "",
+        session_date: str | None = None,
+    ) -> dict[str, Any]:
+        clean_mins = max(1, min(180, int(minutes)))
+        clean_date = (session_date or "").strip() or datetime.now().strftime("%Y-%m-%d")
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        with self._conn() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO pomodoro_sessions (session_date, minutes, task_title, completed_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (clean_date, clean_mins, (task_title or "").strip()[:120], now_iso),
+            )
+            row = conn.execute(
+                "SELECT * FROM pomodoro_sessions WHERE id = ?", (cur.lastrowid,)
+            ).fetchone()
+            return dict(row)
+
+    def apply_offline_ops(
+        self,
+        toggles: list[dict[str, Any]] | None = None,
+        acks: list[int] | None = None,
+        pomodoros: list[dict[str, Any]] | None = None,
+    ) -> dict[str, int]:
+        applied_toggles = 0
+        dropped_toggles = 0
+        applied_acks = 0
+        dropped_acks = 0
+        applied_pomodoros = 0
+        now_iso = datetime.now().isoformat(timespec="seconds")
+        today_str = datetime.now().strftime("%Y-%m-%d")
+
+        with self._conn() as conn:
+            for op in toggles or []:
+                todo_id = op.get("id")
+                done = op.get("done")
+                if todo_id is None or done is None:
+                    dropped_toggles += 1
+                    continue
+                new_done = 1 if bool(done) else 0
+                done_at = now_iso if new_done else None
+                cur = conn.execute(
+                    "UPDATE todos SET done = ?, done_at = ? WHERE id = ?",
+                    (new_done, done_at, int(todo_id)),
+                )
+                if cur.rowcount > 0:
+                    applied_toggles += 1
+                else:
+                    dropped_toggles += 1
+
+            for rem_id in acks or []:
+                cur = conn.execute(
+                    "UPDATE reminders SET acked = 1, acked_at = ? WHERE id = ?",
+                    (now_iso, int(rem_id)),
+                )
+                if cur.rowcount > 0:
+                    applied_acks += 1
+                else:
+                    dropped_acks += 1
+
+            for pomo in pomodoros or []:
+                mins = max(1, min(180, int(pomo.get("minutes") or 25)))
+                title = str(pomo.get("task_title") or "").strip()[:120]
+                sdate = str(pomo.get("session_date") or "").strip() or today_str
+                conn.execute(
+                    """
+                    INSERT INTO pomodoro_sessions (session_date, minutes, task_title, completed_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (sdate, mins, title, now_iso),
+                )
+                applied_pomodoros += 1
+
+        return {
+            "applied_toggles": applied_toggles,
+            "dropped_toggles": dropped_toggles,
+            "applied_acks": applied_acks,
+            "dropped_acks": dropped_acks,
+            "applied_pomodoros": applied_pomodoros,
+        }

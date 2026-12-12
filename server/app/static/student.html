@@ -245,6 +245,67 @@
       text-align: center;
       margin-top: 8px;
     }
+    .offline-banner {
+      border: 2px dashed #111111;
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      font-size: 13px;
+      font-weight: 700;
+      background: #f4f4f4;
+      display: none;
+    }
+    .pomo-main {
+      display: table;
+      width: 100%;
+      margin-bottom: 10px;
+    }
+    .pomo-left {
+      display: table-cell;
+      vertical-align: middle;
+    }
+    .pomo-right {
+      display: table-cell;
+      vertical-align: middle;
+      text-align: right;
+    }
+    .pomo-clock {
+      font-size: 34px;
+      font-weight: 700;
+      letter-spacing: 1px;
+      line-height: 1.1;
+    }
+    .pomo-phase {
+      font-size: 13px;
+      color: #333333;
+      margin-top: 3px;
+    }
+    .pomo-actions {
+      margin-top: 8px;
+    }
+    .pomo-actions .btn {
+      margin-right: 6px;
+      margin-bottom: 6px;
+    }
+    .pomo-presets {
+      margin-top: 6px;
+      font-size: 12px;
+      color: #444444;
+    }
+    .pomo-done-box {
+      border: 2px solid #111111;
+      background: #f2f2f2;
+      border-radius: 6px;
+      padding: 8px 10px;
+      margin-bottom: 10px;
+      display: none;
+    }
+    .todo-focus-cell {
+      display: table-cell;
+      width: 60px;
+      vertical-align: middle;
+      text-align: right;
+    }
   </style>
 </head>
 <body>
@@ -271,6 +332,8 @@
 
     <div class="reminder-box" id="reminderBox"></div>
 
+    <div class="offline-banner" id="offlineBanner"></div>
+
     <div class="card">
       <div class="card-head">
         <div class="card-title" id="parentTitle">爸爸妈妈的话</div>
@@ -285,6 +348,35 @@
       </div>
       <div class="progress-track"><div class="progress-fill" id="progressFill"></div></div>
       <div id="todoList"></div>
+    </div>
+
+    <div class="card" id="pomoCard">
+      <div class="card-head">
+        <div class="card-title">番茄专注钟</div>
+        <div class="card-action"><span class="badge" id="pomoStatsBadge">今日 0 个 (0分钟)</span></div>
+      </div>
+      <div class="pomo-done-box" id="pomoDoneBox">
+        <div id="pomoDoneText" style="font-weight:700; margin-bottom:6px;"></div>
+        <button type="button" class="btn btn-dark btn-sm" id="pomoDoneNextBtn" onclick="pomoHandleDoneNext()">开始休息</button>
+        <button type="button" class="btn btn-sm" onclick="pomoDismissDone()">知道了</button>
+      </div>
+      <div class="pomo-main">
+        <div class="pomo-left">
+          <div class="pomo-clock" id="pomoClock">25:00</div>
+          <div class="pomo-phase" id="pomoPhase">准备专注 · 墨水屏省电刷新</div>
+        </div>
+        <div class="pomo-right">
+          <button type="button" class="btn btn-dark" id="pomoPrimaryBtn" onclick="pomoToggleStart()">开始专注</button>
+        </div>
+      </div>
+      <div class="pomo-actions">
+        <button type="button" class="btn btn-sm" id="pomoSwitchBtn" onclick="pomoSwitchMode()">切到休息</button>
+        <button type="button" class="btn btn-sm" onclick="pomoReset()">重置</button>
+        <button type="button" class="btn btn-sm" onclick="pomoSetPreset(15)">15分</button>
+        <button type="button" class="btn btn-sm" onclick="pomoSetPreset(25)">25分</button>
+        <button type="button" class="btn btn-sm" onclick="pomoSetPreset(40)">40分</button>
+      </div>
+      <div class="pomo-presets" id="pomoTaskHint">点击待办右侧「专注」可绑定当前任务</div>
     </div>
 
     <div class="card">
@@ -304,6 +396,43 @@
     var stateData = null;
     var showTomorrowManual = null;
     var deviceToken = "";
+    var STORAGE_STATE_KEY = "studypanel_cached_state_v1";
+    var STORAGE_TOGGLES_KEY = "studypanel_pending_toggles_v1";
+    var STORAGE_ACKS_KEY = "studypanel_pending_acks_v1";
+    var STORAGE_POMOS_KEY = "studypanel_pending_pomodoros_v1";
+    var STORAGE_POMO_RUNTIME_KEY = "studypanel_pomodoro_runtime_v1";
+
+    var pendingToggles = [];
+    var pendingAcks = [];
+    var pendingPomodoros = [];
+    var pomoTimerHandle = null;
+    var pomoDoneNextMode = "break";
+    var pomoState = {
+      mode: "idle", // "idle" | "focus" | "break"
+      paused: false,
+      focusMinutes: 25,
+      breakMinutes: 5,
+      endTs: 0,
+      remainingSec: 25 * 60,
+      taskTitle: ""
+    };
+
+    function storageGetJson(key, fallback) {
+      try {
+        var raw = localStorage.getItem(key);
+        if (!raw) return fallback;
+        var parsed = JSON.parse(raw);
+        return parsed !== null && parsed !== undefined ? parsed : fallback;
+      } catch (e) {
+        return fallback;
+      }
+    }
+
+    function storageSetJson(key, val) {
+      try {
+        localStorage.setItem(key, JSON.stringify(val));
+      } catch (e) {}
+    }
 
     function readQueryToken() {
       var q = window.location.search || "";
@@ -318,7 +447,7 @@
       return "";
     }
 
-    (function initToken() {
+    (function initLocalStore() {
       var urlTok = readQueryToken();
       if (urlTok) {
         deviceToken = urlTok;
@@ -326,7 +455,157 @@
       } else {
         try { deviceToken = localStorage.getItem("studypanel_device_token") || ""; } catch (e) {}
       }
+      pendingToggles = storageGetJson(STORAGE_TOGGLES_KEY, []);
+      if (!(pendingToggles instanceof Array)) pendingToggles = [];
+      pendingAcks = storageGetJson(STORAGE_ACKS_KEY, []);
+      if (!(pendingAcks instanceof Array)) pendingAcks = [];
+      pendingPomodoros = storageGetJson(STORAGE_POMOS_KEY, []);
+      if (!(pendingPomodoros instanceof Array)) pendingPomodoros = [];
+
+      var savedPomo = storageGetJson(STORAGE_POMO_RUNTIME_KEY, null);
+      if (savedPomo && typeof savedPomo === "object") {
+        pomoState.mode = savedPomo.mode || "idle";
+        pomoState.paused = !!savedPomo.paused;
+        pomoState.focusMinutes = Number(savedPomo.focusMinutes) || 25;
+        pomoState.breakMinutes = Number(savedPomo.breakMinutes) || 5;
+        pomoState.endTs = Number(savedPomo.endTs) || 0;
+        pomoState.remainingSec = Number(savedPomo.remainingSec) || (pomoState.focusMinutes * 60);
+        pomoState.taskTitle = savedPomo.taskTitle || "";
+      }
     })();
+
+    function saveOfflineQueues() {
+      storageSetJson(STORAGE_TOGGLES_KEY, pendingToggles);
+      storageSetJson(STORAGE_ACKS_KEY, pendingAcks);
+      storageSetJson(STORAGE_POMOS_KEY, pendingPomodoros);
+      renderOfflineBanner();
+    }
+
+    function totalPendingCount() {
+      return pendingToggles.length + pendingAcks.length + pendingPomodoros.length;
+    }
+
+    function renderOfflineBanner() {
+      var el = document.getElementById("offlineBanner");
+      if (!el) return;
+      var cnt = totalPendingCount();
+      if (cnt <= 0) {
+        el.style.display = "none";
+        el.innerHTML = "";
+        return;
+      }
+      el.style.display = "block";
+      el.innerHTML = "离线队列中有 " + cnt + " 项待同步记录，联网后点击「刷新同步」自动上传";
+    }
+
+    function pruneStalePendingForDate(todayStr) {
+      if (!todayStr) return;
+      var kept = [];
+      for (var i = 0; i < pendingToggles.length; i++) {
+        var op = pendingToggles[i];
+        if (!op.date || op.date === todayStr) {
+          kept.push(op);
+        }
+      }
+      if (kept.length !== pendingToggles.length) {
+        pendingToggles = kept;
+        saveOfflineQueues();
+      }
+    }
+
+    function recomputeLocalStats() {
+      if (!stateData) return;
+      var todos = stateData.todos || [];
+      var doneCnt = 0;
+      for (var i = 0; i < todos.length; i++) {
+        if (todos[i].done) doneCnt++;
+      }
+      stateData.stats = {
+        total: todos.length,
+        done: doneCnt,
+        percent: todos.length > 0 ? Math.round((doneCnt * 100) / todos.length) : 0
+      };
+    }
+
+    function applyPendingToState() {
+      if (!stateData) return;
+      pruneStalePendingForDate(stateData.date || "");
+      var todos = stateData.todos || [];
+      for (var i = 0; i < pendingToggles.length; i++) {
+        var op = pendingToggles[i];
+        for (var j = 0; j < todos.length; j++) {
+          if (todos[j].id === op.id) {
+            todos[j].done = !!op.done;
+            break;
+          }
+        }
+      }
+      recomputeLocalStats();
+
+      if (pendingAcks.length && stateData.pending_reminders) {
+        var keptRem = [];
+        for (var r = 0; r < stateData.pending_reminders.length; r++) {
+          var rem = stateData.pending_reminders[r];
+          var acked = false;
+          for (var a = 0; a < pendingAcks.length; a++) {
+            if (pendingAcks[a] === rem.id) {
+              acked = true;
+              break;
+            }
+          }
+          if (!acked) keptRem.push(rem);
+        }
+        stateData.pending_reminders = keptRem;
+      }
+
+      if (pendingPomodoros.length) {
+        if (!stateData.pomodoro) {
+          stateData.pomodoro = { today_count: 0, today_minutes: 0 };
+        }
+        for (var p = 0; p < pendingPomodoros.length; p++) {
+          var item = pendingPomodoros[p];
+          if (!item.session_date || item.session_date === stateData.date) {
+            stateData.pomodoro.today_count = (stateData.pomodoro.today_count || 0) + 1;
+            stateData.pomodoro.today_minutes = (stateData.pomodoro.today_minutes || 0) + (Number(item.minutes) || 25);
+          }
+        }
+      }
+    }
+
+    function enqueueToggle(id, done) {
+      var todayStr = (stateData && stateData.date) ? stateData.date : "";
+      var updated = false;
+      for (var i = 0; i < pendingToggles.length; i++) {
+        if (pendingToggles[i].id === id) {
+          pendingToggles[i].done = !!done;
+          pendingToggles[i].date = todayStr;
+          updated = true;
+          break;
+        }
+      }
+      if (!updated) {
+        pendingToggles.push({ id: id, done: !!done, date: todayStr });
+      }
+      saveOfflineQueues();
+    }
+
+    function enqueueAck(id) {
+      for (var i = 0; i < pendingAcks.length; i++) {
+        if (pendingAcks[i] === id) return;
+      }
+      pendingAcks.push(id);
+      saveOfflineQueues();
+    }
+
+    function enqueuePomodoro(minutes, taskTitle) {
+      var todayStr = (stateData && stateData.date) ? stateData.date : "";
+      pendingPomodoros.push({
+        minutes: minutes,
+        task_title: taskTitle || "",
+        session_date: todayStr
+      });
+      saveOfflineQueues();
+    }
 
     function esc(s) {
       return String(s || "").replace(/[&<>"']/g, function (c) {
@@ -345,20 +624,24 @@
         if (xhr.readyState !== 4) return;
         if (xhr.status === 401) {
           document.getElementById("tokenBox").style.display = "block";
-          cb("需要验证设备令牌 (DEVICE_TOKEN)", null);
+          cb("需要验证设备令牌 (DEVICE_TOKEN)", null, 401);
           return;
         }
         if (xhr.status < 200 || xhr.status >= 300) {
-          cb("请求失败 (HTTP " + xhr.status + ")", null);
+          cb("请求失败 (HTTP " + xhr.status + ")", null, xhr.status);
           return;
         }
         try {
-          cb(null, JSON.parse(xhr.responseText));
+          cb(null, JSON.parse(xhr.responseText), xhr.status);
         } catch (e) {
-          cb("数据解析失败", null);
+          cb("数据解析失败", null, xhr.status);
         }
       };
-      xhr.send(bodyObj ? JSON.stringify(bodyObj) : null);
+      try {
+        xhr.send(bodyObj ? JSON.stringify(bodyObj) : null);
+      } catch (e) {
+        cb("网络不可达", null, 0);
+      }
     }
 
     function saveToken() {
@@ -373,18 +656,64 @@
       document.getElementById("statusBar").textContent = msg;
     }
 
+    function applyServerState(data, extraMsg) {
+      stateData = data;
+      document.getElementById("tokenBox").style.display = "none";
+      applyPendingToState();
+      storageSetJson(STORAGE_STATE_KEY, stateData);
+      syncPomodoroDefaultsFromState();
+      renderAll();
+      var suffix = extraMsg ? (" · " + extraMsg) : " · 点击任务即可直接打卡";
+      setStatus("已同步 (" + (data.server_time || "") + ")" + suffix);
+    }
+
     function loadState() {
+      if (totalPendingCount() > 0) {
+        setStatus("正在上传离线记录并同步...");
+        var payload = {
+          toggles: [],
+          acks: pendingAcks.slice(0),
+          pomodoros: pendingPomodoros.slice(0)
+        };
+        for (var i = 0; i < pendingToggles.length; i++) {
+          payload.toggles.push({ id: pendingToggles[i].id, done: !!pendingToggles[i].done });
+        }
+        requestJson("POST", "/api/offline/sync", payload, function (err, res) {
+          if (!err && res && res.state) {
+            pendingToggles = [];
+            pendingAcks = [];
+            pendingPomodoros = [];
+            saveOfflineQueues();
+            applyServerState(res.state, "离线记录已全部上传");
+            return;
+          }
+          // Network offline or error: keep local cached state usable
+          loadCachedFallback(err);
+        });
+        return;
+      }
+
       setStatus("正在同步...");
       requestJson("GET", "/api/state?t=" + (new Date().getTime()), null, function (err, data) {
         if (err) {
-          setStatus(err);
+          loadCachedFallback(err);
           return;
         }
-        stateData = data;
-        document.getElementById("tokenBox").style.display = "none";
-        renderAll();
-        setStatus("已同步 (" + (data.server_time || "") + ") · 点击任务即可直接打卡");
+        applyServerState(data, "");
       });
+    }
+
+    function loadCachedFallback(errMsg) {
+      var cached = stateData || storageGetJson(STORAGE_STATE_KEY, null);
+      if (cached) {
+        stateData = cached;
+        applyPendingToState();
+        syncPomodoroDefaultsFromState();
+        renderAll();
+        setStatus("离线模式（" + errMsg + "）· 可先离线打卡，联网后自动同步");
+      } else {
+        setStatus(errMsg);
+      }
     }
 
     function renderAll() {
@@ -408,8 +737,10 @@
       document.getElementById("todoPercent").textContent = (stats.percent || 0) + "%";
       document.getElementById("progressFill").style.width = (stats.percent || 0) + "%";
 
+      renderOfflineBanner();
       renderReminders();
       renderTodos();
+      renderPomodoro();
       renderTimetable();
     }
 
@@ -451,6 +782,9 @@
         if (t.time_hint) {
           meta += '<span class="badge">' + esc(t.time_hint) + '</span>';
         }
+        var focusBtn = !t.done
+          ? '<div class="todo-focus-cell"><button type="button" class="btn btn-sm" onclick="focusOnTodo(event, ' + i + ')">专注</button></div>'
+          : '<div class="todo-focus-cell"></div>';
         html +=
           '<div class="' + cls + '" onclick="toggleTodo(' + t.id + ', ' + (!t.done ? "true" : "false") + ')">' +
             '<div class="todo-check-cell"><span class="check-box">' + mark + '</span></div>' +
@@ -458,9 +792,24 @@
               '<div class="todo-title">' + esc(t.title) + '</div>' +
               '<div class="todo-meta">' + meta + '</div>' +
             '</div>' +
+            focusBtn +
           '</div>';
       }
       el.innerHTML = html;
+    }
+
+    function focusOnTodo(evt, idx) {
+      if (evt && evt.stopPropagation) evt.stopPropagation();
+      if (evt) evt.cancelBubble = true;
+      var todos = (stateData && stateData.todos) ? stateData.todos : [];
+      if (idx < 0 || idx >= todos.length) return;
+      pomoState.taskTitle = todos[idx].title || "";
+      if (pomoState.mode === "idle") {
+        pomoStart("focus");
+      } else {
+        savePomoRuntime();
+        renderPomodoro();
+      }
     }
 
     function renderTimetable() {
@@ -499,26 +848,287 @@
     }
 
     function toggleTodo(id, done) {
-      setStatus("正在更新打卡状态...");
-      requestJson("POST", "/api/todos/" + id + "/toggle", { done: done }, function (err) {
+      if (stateData && stateData.todos) {
+        for (var i = 0; i < stateData.todos.length; i++) {
+          if (stateData.todos[i].id === id) {
+            stateData.todos[i].done = !!done;
+            break;
+          }
+        }
+        recomputeLocalStats();
+        storageSetJson(STORAGE_STATE_KEY, stateData);
+        renderAll();
+      }
+      setStatus("正在同步打卡状态...");
+      requestJson("POST", "/api/todos/" + id + "/toggle", { done: done }, function (err, res, statusCode) {
         if (err) {
-          setStatus(err);
+          if (statusCode === 401 || statusCode === 404) {
+            setStatus(err);
+            return;
+          }
+          enqueueToggle(id, done);
+          setStatus("网络未连接，已加入离线打卡队列（待同步 " + totalPendingCount() + " 项）");
           return;
         }
-        loadState();
+        if (totalPendingCount() > 0) {
+          loadState();
+        } else {
+          setStatus("打卡已同步");
+        }
       });
     }
 
     function ackReminder(id) {
-      requestJson("POST", "/api/reminders/" + id + "/ack", null, function (err) {
+      if (stateData && stateData.pending_reminders) {
+        var next = [];
+        for (var i = 0; i < stateData.pending_reminders.length; i++) {
+          if (stateData.pending_reminders[i].id !== id) {
+            next.push(stateData.pending_reminders[i]);
+          }
+        }
+        stateData.pending_reminders = next;
+        storageSetJson(STORAGE_STATE_KEY, stateData);
+        renderReminders();
+      }
+      requestJson("POST", "/api/reminders/" + id + "/ack", null, function (err, res, statusCode) {
         if (err) {
-          setStatus(err);
+          if (statusCode === 401 || statusCode === 404) {
+            setStatus(err);
+            return;
+          }
+          enqueueAck(id);
+          setStatus("提醒确认已暂存离线队列，联网后自动同步");
           return;
         }
-        loadState();
+        setStatus("提醒已确认");
       });
     }
 
+    // --- Pomodoro Timer (E-Ink low-flash, ES5) ---
+    function savePomoRuntime() {
+      storageSetJson(STORAGE_POMO_RUNTIME_KEY, pomoState);
+    }
+
+    function syncPomodoroDefaultsFromState() {
+      if (!stateData || !stateData.settings) return;
+      var f = Number(stateData.settings.pomodoro_focus_minutes) || 25;
+      var b = Number(stateData.settings.pomodoro_break_minutes) || 5;
+      pomoState.focusMinutes = f;
+      pomoState.breakMinutes = b;
+      if (pomoState.mode === "idle") {
+        pomoState.remainingSec = f * 60;
+      }
+    }
+
+    function formatClock(sec) {
+      var s = Math.max(0, Math.floor(sec));
+      var m = Math.floor(s / 60);
+      var r = s % 60;
+      return (m < 10 ? "0" : "") + m + ":" + (r < 10 ? "0" : "") + r;
+    }
+
+    function getPomoRemainingSec() {
+      if (pomoState.mode === "idle") {
+        return pomoState.focusMinutes * 60;
+      }
+      if (pomoState.paused) {
+        return Math.max(0, Math.floor(pomoState.remainingSec));
+      }
+      var diff = Math.ceil((pomoState.endTs - (new Date().getTime())) / 1000);
+      return diff > 0 ? diff : 0;
+    }
+
+    function renderPomodoro() {
+      var badge = document.getElementById("pomoStatsBadge");
+      if (badge) {
+        var stats = (stateData && stateData.pomodoro) ? stateData.pomodoro : { today_count: 0, today_minutes: 0 };
+        badge.textContent = "今日 " + (stats.today_count || 0) + " 个 (" + (stats.today_minutes || 0) + "分钟)";
+      }
+      var rem = getPomoRemainingSec();
+      document.getElementById("pomoClock").textContent = formatClock(rem);
+
+      var phaseEl = document.getElementById("pomoPhase");
+      var primaryBtn = document.getElementById("pomoPrimaryBtn");
+      var switchBtn = document.getElementById("pomoSwitchBtn");
+      if (pomoState.mode === "idle") {
+        phaseEl.textContent = "准备专注 (" + pomoState.focusMinutes + "分 / 休" + pomoState.breakMinutes + "分)";
+        primaryBtn.textContent = "开始专注";
+        switchBtn.textContent = "开始休息";
+      } else if (pomoState.mode === "focus") {
+        phaseEl.textContent = pomoState.paused ? "专注已暂停" : "专注中 · 省电定时刷新";
+        primaryBtn.textContent = pomoState.paused ? "继续专注" : "暂停";
+        switchBtn.textContent = "切到休息";
+      } else {
+        phaseEl.textContent = pomoState.paused ? "休息已暂停" : "休息放松中 · 远眺护眼";
+        primaryBtn.textContent = pomoState.paused ? "继续休息" : "暂停";
+        switchBtn.textContent = "切回专注";
+      }
+
+      var hintEl = document.getElementById("pomoTaskHint");
+      if (hintEl) {
+        hintEl.textContent = pomoState.taskTitle
+          ? ("当前专注任务：" + pomoState.taskTitle)
+          : "点击待办右侧「专注」可绑定当前任务";
+      }
+    }
+
+    function schedulePomoTick() {
+      if (pomoTimerHandle) {
+        clearTimeout(pomoTimerHandle);
+        pomoTimerHandle = null;
+      }
+      if (pomoState.mode === "idle" || pomoState.paused) return;
+      var rem = getPomoRemainingSec();
+      if (rem <= 0) {
+        onPomoFinished();
+        return;
+      }
+      // E-Ink low-flash cadence: 15s during normal countdown, 5s in final minute
+      var waitSec = rem > 60 ? Math.min(15, rem - 60) : Math.min(5, rem);
+      if (waitSec < 1) waitSec = 1;
+      pomoTimerHandle = setTimeout(function () {
+        renderPomodoro();
+        schedulePomoTick();
+      }, waitSec * 1000);
+    }
+
+    function pomoStart(mode) {
+      var mins = mode === "break" ? pomoState.breakMinutes : pomoState.focusMinutes;
+      pomoState.mode = mode;
+      pomoState.paused = false;
+      pomoState.remainingSec = mins * 60;
+      pomoState.endTs = (new Date().getTime()) + (mins * 60 * 1000);
+      pomoDismissDone();
+      savePomoRuntime();
+      renderPomodoro();
+      schedulePomoTick();
+    }
+
+    function pomoToggleStart() {
+      if (pomoState.mode === "idle") {
+        pomoStart("focus");
+        return;
+      }
+      if (pomoState.paused) {
+        pomoState.paused = false;
+        pomoState.endTs = (new Date().getTime()) + (pomoState.remainingSec * 1000);
+        savePomoRuntime();
+        renderPomodoro();
+        schedulePomoTick();
+      } else {
+        pomoState.remainingSec = getPomoRemainingSec();
+        pomoState.paused = true;
+        savePomoRuntime();
+        renderPomodoro();
+        schedulePomoTick();
+      }
+    }
+
+    function pomoSwitchMode() {
+      if (pomoState.mode === "break") {
+        pomoStart("focus");
+      } else {
+        pomoStart("break");
+      }
+    }
+
+    function pomoReset() {
+      if (pomoTimerHandle) {
+        clearTimeout(pomoTimerHandle);
+        pomoTimerHandle = null;
+      }
+      pomoState.mode = "idle";
+      pomoState.paused = false;
+      pomoState.endTs = 0;
+      pomoState.remainingSec = pomoState.focusMinutes * 60;
+      savePomoRuntime();
+      renderPomodoro();
+    }
+
+    function pomoSetPreset(mins) {
+      pomoState.focusMinutes = mins;
+      if (pomoState.mode === "idle" || (pomoState.mode === "focus" && pomoState.paused)) {
+        pomoState.remainingSec = mins * 60;
+      } else if (pomoState.mode === "focus") {
+        pomoStart("focus");
+        return;
+      }
+      savePomoRuntime();
+      renderPomodoro();
+    }
+
+    function pomoDismissDone() {
+      var box = document.getElementById("pomoDoneBox");
+      if (box) box.style.display = "none";
+    }
+
+    function pomoHandleDoneNext() {
+      pomoStart(pomoDoneNextMode);
+    }
+
+    function onPomoFinished() {
+      var finishedMode = pomoState.mode;
+      var finishedMins = pomoState.focusMinutes;
+      var finishedTask = pomoState.taskTitle || "";
+      pomoReset();
+
+      var box = document.getElementById("pomoDoneBox");
+      var textEl = document.getElementById("pomoDoneText");
+      var nextBtn = document.getElementById("pomoDoneNextBtn");
+      if (finishedMode === "focus") {
+        pomoDoneNextMode = "break";
+        textEl.textContent = "专注 " + finishedMins + " 分钟完成！太棒啦，起来休息 " + pomoState.breakMinutes + " 分钟吧~";
+        nextBtn.textContent = "开始休息 (" + pomoState.breakMinutes + "分)";
+        box.style.display = "block";
+        recordCompletedPomodoro(finishedMins, finishedTask);
+      } else {
+        pomoDoneNextMode = "focus";
+        textEl.textContent = "休息结束啦，准备开始下一轮专注吗？";
+        nextBtn.textContent = "开始专注 (" + pomoState.focusMinutes + "分)";
+        box.style.display = "block";
+      }
+    }
+
+    function recordCompletedPomodoro(minutes, taskTitle) {
+      if (stateData) {
+        if (!stateData.pomodoro) stateData.pomodoro = { today_count: 0, today_minutes: 0 };
+        stateData.pomodoro.today_count = (stateData.pomodoro.today_count || 0) + 1;
+        stateData.pomodoro.today_minutes = (stateData.pomodoro.today_minutes || 0) + minutes;
+        storageSetJson(STORAGE_STATE_KEY, stateData);
+        renderPomodoro();
+      }
+      var todayStr = (stateData && stateData.date) ? stateData.date : "";
+      requestJson("POST", "/api/pomodoro/complete", {
+        minutes: minutes,
+        task_title: taskTitle,
+        session_date: todayStr || null
+      }, function (err, res, statusCode) {
+        if (err) {
+          if (statusCode === 401) return;
+          enqueuePomodoro(minutes, taskTitle);
+          setStatus("番茄记录已暂存离线队列，联网后自动同步");
+          return;
+        }
+        if (res && res.pomodoro && stateData) {
+          stateData.pomodoro = res.pomodoro;
+          storageSetJson(STORAGE_STATE_KEY, stateData);
+          renderPomodoro();
+        }
+      });
+    }
+
+    if (window.addEventListener) {
+      window.addEventListener("online", function () {
+        if (totalPendingCount() > 0) {
+          loadState();
+        }
+      }, false);
+    }
+
+    renderPomodoro();
+    if (pomoState.mode !== "idle" && !pomoState.paused) {
+      schedulePomoTick();
+    }
     loadState();
   </script>
 </body>

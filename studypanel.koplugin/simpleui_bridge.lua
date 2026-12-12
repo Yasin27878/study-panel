@@ -1,23 +1,30 @@
 --[[--
 Optional integration bridge with doctorhetfield-cmd/simpleui.koplugin.
 Registers:
-  1. Three independent Home Screen widgets under category "extras":
-     - "studypanel_quote":     每日鼓励语 (Parent Encouragement)
-     - "studypanel_timetable": 今日课程表 (Active Timetable)
-     - "studypanel_todos":     今日待办打卡 (Interactive Todos + Progress)
+  1. Four cohesive Home Screen widgets under category "extras":
+     - "studypanel_quote":     每日鼓励语 (Editorial Quote Card with left accent bar)
+     - "studypanel_timetable": 今日课程表 (Clean Timetable Card with header & divider)
+     - "studypanel_todos":     今日待办打卡 (Checklist Card with visual progress bar)
+     - "studypanel_pomodoro":  番茄专注钟 (Minimalist Big-Clock Focus Card)
      Each widget respects Bento column width (`w`), per-module Scale, custom Min Height,
      Text Alignment, `fills_row_height` (`ctx.grow_h`), and SimpleUI Chrome/Background.
-  2. Quick Actions ("studypanel_tasks", "studypanel_sync") for Navigation Bar / Quick Actions.
+  2. Five Bottom Navigation Bar Quick Actions ("studypanel_home", "studypanel_tasks",
+     "studypanel_timetable", "studypanel_pomodoro", "studypanel_sync").
 Safe no-op when SimpleUI is not installed.
 --]]--
 
 local Blitbuffer = require("ffi/blitbuffer")
 local Device = require("device")
 local Font = require("ui/font")
+local FrameContainer = require("ui/widget/container/framecontainer")
 local Geom = require("ui/geometry")
 local GestureRange = require("ui/gesturerange")
+local HorizontalGroup = require("ui/widget/horizontalgroup")
+local HorizontalSpan = require("ui/widget/horizontalspan")
 local InputContainer = require("ui/widget/container/inputcontainer")
+local LineWidget = require("ui/widget/linewidget")
 local TextBoxWidget = require("ui/widget/textboxwidget")
+local TextWidget = require("ui/widget/textwidget")
 local VerticalGroup = require("ui/widget/verticalgroup")
 local VerticalSpan = require("ui/widget/verticalspan")
 local logger = require("logger")
@@ -49,11 +56,21 @@ local function _getState()
     return plugin and plugin.settings and plugin.settings.cached_state, plugin
 end
 
--- Identifies everything the three cards render. server_time is deliberately
+-- Identifies everything the cards render. server_time is deliberately
 -- excluded: a periodic poll that returns identical data must not repaint the
 -- e-ink screen.
 function SimpleUIBridge.stateSignature(state)
-    if type(state) ~= "table" then return "" end
+    local plugin = _getPlugin()
+    local pending_cnt = (plugin and plugin.getPendingCount) and plugin:getPendingCount() or 0
+    local pomo_sig = ""
+    if plugin and plugin.getPomodoroStatusText and plugin.getPomodoroTodayStats then
+        local pcnt, pmins = plugin:getPomodoroTodayStats()
+        local pr = plugin:getPomodoroRuntime()
+        pomo_sig = plugin:getPomodoroStatusText() .. "/" .. tostring(pcnt) .. "/" .. tostring(pmins) .. "/" .. tostring(pr.task_title or "")
+    end
+    if type(state) ~= "table" then
+        return "empty#" .. tostring(pending_cnt) .. "#" .. pomo_sig
+    end
     local settings = state.settings or {}
     local stats = state.stats or {}
     local parts = {
@@ -67,6 +84,8 @@ function SimpleUIBridge.stateSignature(state)
         tostring(settings.encouragement or ""),
         tostring(settings.encouragement_updated_at or ""),
         string.format("%d/%d/%d", stats.done or 0, stats.total or 0, stats.percent or 0),
+        "P:" .. tostring(pending_cnt),
+        "M:" .. pomo_sig,
     }
     -- Every field a card actually paints must be part of the fingerprint,
     -- otherwise a change (e.g. a new class time or task hint) never repaints.
@@ -106,6 +125,11 @@ function SimpleUIBridge.isStateStale(state)
 end
 
 local function _syncHintText(state)
+    local plugin = _getPlugin()
+    local pending = (plugin and plugin.getPendingCount) and plugin:getPendingCount() or 0
+    if pending > 0 then
+        return string.format("↻ 离线待同步 %d 项 · 点此上传", pending)
+    end
     if SimpleUIBridge.isStateStale(state) then
         return string.format("⚠ 数据为 %s，点此同步", state and state.date or "旧数据")
     end
@@ -231,6 +255,81 @@ local function _makeTextRow(text, w, font_name, fs, fgcolor, align, pad_bottom)
         }
     end
     return tb
+end
+
+local function _makeHairline(w, color)
+    return LineWidget:new{
+        dimen = Geom:new{ w = math.max(1, w), h = 1 },
+        background = color or Blitbuffer.COLOR_GRAY_B,
+    }
+end
+
+local function _makeCardHeader(left_text, right_text, w, fs, ink, gap)
+    local right_w = 0
+    local right_widget = nil
+    if right_text and right_text ~= "" then
+        right_widget = TextWidget:new{
+            text = tostring(right_text),
+            face = Font:getFace("x_smallinfofont", fs),
+            fgcolor = ink.sub,
+        }
+        right_w = right_widget:getSize().w
+    end
+    local sep_w = right_w > 0 and Screen:scaleBySize(6) or 0
+    local left_w = math.max(Screen:scaleBySize(40), w - right_w - sep_w)
+    local left_widget = TextBoxWidget:new{
+        text = tostring(left_text or ""),
+        face = Font:getFace("x_smallinfofont", fs),
+        width = left_w,
+        alignment = "left",
+        fgcolor = ink.sub,
+    }
+    local row
+    if right_widget then
+        row = HorizontalGroup:new{
+            align = "center",
+            left_widget,
+            HorizontalSpan:new{ width = sep_w },
+            right_widget,
+        }
+    else
+        row = left_widget
+    end
+    return VerticalGroup:new{
+        align = "left",
+        row,
+        VerticalSpan:new{ width = math.max(2, math.floor((gap or 4) * 0.7)) },
+        _makeHairline(w, Blitbuffer.COLOR_GRAY_B),
+        VerticalSpan:new{ width = gap or 4 },
+    }
+end
+
+local function _makeProgressBar(w, percent, bar_h, ink)
+    local pct = math.max(0, math.min(100, tonumber(percent) or 0))
+    local inner_w = math.max(4, w - 2)
+    local fill_w = math.floor(inner_w * pct / 100)
+    local rem_w = math.max(0, inner_w - fill_w)
+    local bar_children = HorizontalGroup:new{ align = "center" }
+    if fill_w > 0 then
+        table.insert(bar_children, LineWidget:new{
+            dimen = Geom:new{ w = fill_w, h = bar_h },
+            background = ink.blk or Blitbuffer.COLOR_BLACK,
+        })
+    end
+    if rem_w > 0 then
+        table.insert(bar_children, LineWidget:new{
+            dimen = Geom:new{ w = rem_w, h = bar_h },
+            background = Blitbuffer.COLOR_GRAY_E,
+        })
+    end
+    return FrameContainer:new{
+        bordersize = 1,
+        padding = 0,
+        margin = 0,
+        color = ink.sub or Blitbuffer.COLOR_DARK_GRAY,
+        background = Blitbuffer.COLOR_WHITE,
+        bar_children,
+    }
 end
 
 local function _makeTapBox(widget, w, on_tap, ges_name)
@@ -397,26 +496,42 @@ local function _buildQuoteWidget(w, ctx)
     local ink = (ctx and ctx.ink) or { blk = Blitbuffer.COLOR_BLACK, sub = Blitbuffer.COLOR_DARK_GRAY }
     local state = _getState()
 
-    local title_fs = math.max(11, math.floor(Screen:scaleBySize(14) * scale))
-    local body_fs = math.max(12, math.floor(Screen:scaleBySize(17) * scale))
+    local title_fs = math.max(10, math.floor(Screen:scaleBySize(12) * scale))
+    local body_fs = math.max(12, math.floor(Screen:scaleBySize(15) * scale))
     local gap = math.max(2, math.floor(Screen:scaleBySize(5) * scale))
 
     local vg = VerticalGroup:new{ align = align }
     local stale = SimpleUIBridge.isStateStale(state)
     if not state then
-        table.insert(vg, _makeTextRow("\u{f075} 等待同步鼓励语（点击同步）", w, "smallinfofont", title_fs, ink.sub, align))
+        table.insert(vg, _makeTextRow("\u{f075} 等待同步鼓励语（点击同步）", w, "smallinfofont", body_fs, ink.sub, align))
     else
         local settings = state.settings or {}
         local show_header = _getSetting(pfx .. mod_id .. "_show_header", true)
         if show_header then
             local ptitle = settings.parent_title or "爸爸妈妈的话"
-            table.insert(vg, _makeTextRow("\u{f075} " .. ptitle, w, "x_smallinfofont", title_fs, ink.sub, align, gap))
+            local right_badge = stale and "⚠ 旧数据" or ""
+            table.insert(vg, _makeCardHeader("\u{f075} " .. ptitle, right_badge, w, title_fs, ink, gap))
         end
         local enc = settings.encouragement or "今天也要开心看书哦！"
-        table.insert(vg, _makeTextRow(enc, w, "smallinfofont", body_fs, ink.blk, align))
-        if stale then
-            table.insert(vg, _makeTextRow(_syncHintText(state), w, "x_smallinfofont", title_fs, ink.sub, align, gap))
-        end
+        local accent_w = math.max(2, math.floor(Screen:scaleBySize(3) * scale))
+        local accent_gap = math.max(4, math.floor(Screen:scaleBySize(8) * scale))
+        local quote_tb = TextBoxWidget:new{
+            text = enc,
+            face = Font:getFace("smallinfofont", body_fs),
+            width = math.max(1, w - accent_w - accent_gap),
+            alignment = align,
+            fgcolor = ink.blk,
+        }
+        local quote_h = math.max(Screen:scaleBySize(16), quote_tb:getSize().h)
+        table.insert(vg, HorizontalGroup:new{
+            align = "center",
+            LineWidget:new{
+                dimen = Geom:new{ w = accent_w, h = quote_h },
+                background = ink.blk,
+            },
+            HorizontalSpan:new{ width = accent_gap },
+            quote_tb,
+        })
     end
 
     return _finalizeModuleWidget(vg, w, mod_id, ctx, function()
@@ -424,7 +539,7 @@ local function _buildQuoteWidget(w, ctx)
             _syncFromWidget()
         else
             local plugin = _getPlugin()
-            if plugin then plugin:showTimetableViewer() end
+            if plugin then plugin:openDashboard("overview") end
         end
     end, align)
 end
@@ -433,8 +548,8 @@ local function _makeQuoteModule()
     local mod_id = "studypanel_quote"
     local M = {
         id = mod_id,
-        name = "每日鼓励语",
-        label = "每日鼓励语",
+        name = "YY每日鼓励语",
+        label = "YY鼓励语",
         category = "extras",
         enabled_key = mod_id .. "_enabled",
         default_on = false,
@@ -493,21 +608,22 @@ local function _buildTimetableWidget(w, ctx)
     local ink = (ctx and ctx.ink) or { blk = Blitbuffer.COLOR_BLACK, sub = Blitbuffer.COLOR_DARK_GRAY }
     local state = _getState()
 
-    local title_fs = math.max(11, math.floor(Screen:scaleBySize(14) * scale))
-    local body_fs = math.max(12, math.floor(Screen:scaleBySize(16) * scale))
+    local title_fs = math.max(10, math.floor(Screen:scaleBySize(12) * scale))
+    local body_fs = math.max(12, math.floor(Screen:scaleBySize(15) * scale))
     local gap = math.max(2, math.floor(Screen:scaleBySize(4) * scale))
 
     local vg = VerticalGroup:new{ align = align }
     local stale = SimpleUIBridge.isStateStale(state)
     if not state then
-        table.insert(vg, _makeTextRow("\u{f073} 尚未同步课程表（点击同步）", w, "smallinfofont", title_fs, ink.sub, align))
+        table.insert(vg, _makeTextRow("\u{f073} 尚未同步课程表（点击同步）", w, "smallinfofont", body_fs, ink.sub, align))
     else
-        local tt_title = state.active_timetable_title or "今日课程表"
-        table.insert(vg, _makeTextRow("\u{f073} " .. tt_title, w, "x_smallinfofont", title_fs, ink.sub, align, gap))
-
         local tt = state.active_timetable or {}
+        local tt_title = state.active_timetable_title or "今日课程表"
+        local right_badge = stale and "⚠ 同步" or (#tt > 0 and string.format("%d节", #tt) or "休息")
+        table.insert(vg, _makeCardHeader("\u{f073} " .. tt_title, right_badge, w, title_fs, ink, gap))
+
         if #tt == 0 then
-            table.insert(vg, _makeTextRow("今日休息，自由安排", w, "smallinfofont", body_fs, ink.sub, align))
+            table.insert(vg, _makeTextRow("今日休息，自由安排阅读", w, "smallinfofont", body_fs, ink.sub, align))
         else
             local compact = _getSetting(pfx .. mod_id .. "_compact", false)
             local max_items = tonumber(_getSetting(pfx .. mod_id .. "_max_items", 6)) or 6
@@ -515,9 +631,11 @@ local function _buildTimetableWidget(w, ctx)
             if compact then
                 local parts = {}
                 for i = 1, count do
-                    table.insert(parts, tt[i].subject or "")
+                    local s = tt[i].subject or ""
+                    if tt[i].note and tt[i].note ~= "" then s = s .. "*" end
+                    table.insert(parts, s)
                 end
-                local text = table.concat(parts, "  ")
+                local text = table.concat(parts, " · ")
                 if #tt > count then text = text .. " …" end
                 table.insert(vg, _makeTextRow(text, w, "smallinfofont", body_fs, ink.blk, align))
             else
@@ -525,16 +643,14 @@ local function _buildTimetableWidget(w, ctx)
                     local c = tt[i]
                     local lbl = (c.period_label and c.period_label ~= "") and (c.period_label .. " ") or ""
                     local note = (c.note and c.note ~= "") and (" [" .. c.note .. "]") or ""
-                    local pad = (i < count or #tt > count) and gap or 0
+                    local pad = (i < count) and gap or 0
                     table.insert(vg, _makeTextRow(lbl .. (c.subject or "") .. note, w, "smallinfofont", body_fs, ink.blk, align, pad))
                 end
                 if #tt > count then
-                    table.insert(vg, _makeTextRow(string.format("还有 %d 节课，点击查看全部…", #tt - count), w, "x_smallinfofont", title_fs, ink.sub, align))
+                    table.insert(vg, VerticalSpan:new{ width = gap })
+                    table.insert(vg, _makeTextRow(string.format("… 余 %d 节，点此看全部", #tt - count), w, "x_smallinfofont", title_fs, ink.sub, align))
                 end
             end
-        end
-        if stale then
-            table.insert(vg, _makeTextRow(_syncHintText(state), w, "x_smallinfofont", title_fs, ink.sub, align, gap))
         end
     end
 
@@ -543,7 +659,7 @@ local function _buildTimetableWidget(w, ctx)
             _syncFromWidget()
         else
             local plugin = _getPlugin()
-            if plugin then plugin:showTimetableViewer() end
+            if plugin then plugin:openDashboard("timetable") end
         end
     end, align)
 end
@@ -552,8 +668,8 @@ local function _makeTimetableModule()
     local mod_id = "studypanel_timetable"
     local M = {
         id = mod_id,
-        name = "今日课程表",
-        label = "今日课程表",
+        name = "YY今日课程表",
+        label = "YY课程表",
         category = "extras",
         enabled_key = mod_id .. "_enabled",
         default_on = false,
@@ -631,20 +747,43 @@ local function _buildTodosWidget(w, ctx)
     local ink = (ctx and ctx.ink) or { blk = Blitbuffer.COLOR_BLACK, sub = Blitbuffer.COLOR_DARK_GRAY }
     local state, plugin = _getState()
 
-    local title_fs = math.max(11, math.floor(Screen:scaleBySize(14) * scale))
-    local body_fs = math.max(12, math.floor(Screen:scaleBySize(16) * scale))
+    local title_fs = math.max(10, math.floor(Screen:scaleBySize(12) * scale))
+    local body_fs = math.max(12, math.floor(Screen:scaleBySize(15) * scale))
     local gap = math.max(2, math.floor(Screen:scaleBySize(5) * scale))
     local direct_toggle = _getSetting(pfx .. mod_id .. "_direct_toggle", true)
 
     local vg = VerticalGroup:new{ align = align }
     local stale = SimpleUIBridge.isStateStale(state)
     if not state then
-        table.insert(vg, _makeTextRow("\u{f046} 尚未同步今日待办（点此设置或同步）", w, "smallinfofont", body_fs, ink.sub, align))
+        table.insert(vg, _makeTextRow("\u{f046} 尚未同步今日待办（点击同步）", w, "smallinfofont", body_fs, ink.sub, align))
     else
         local stats = state.stats or {}
         local todos = state.todos or {}
         local hide_done = _getSetting(pfx .. mod_id .. "_hide_done", false)
         local max_items = tonumber(_getSetting(pfx .. mod_id .. "_max_items", 5)) or 5
+        local pending = (plugin and plugin.getPendingCount) and plugin:getPendingCount() or 0
+
+        local right_badge = string.format("%d/%d · %d%%", stats.done or 0, stats.total or 0, stats.percent or 0)
+        if pending > 0 then
+            right_badge = string.format("%d/%d · 待传%d", stats.done or 0, stats.total or 0, pending)
+        elseif stale then
+            right_badge = "⚠ 旧数据"
+        end
+        local header_widget = _makeCardHeader("\u{f046} 今日待办", right_badge, w, title_fs, ink, math.max(2, math.floor(gap * 0.7)))
+        if direct_toggle then
+            header_widget = _makeTapBox(header_widget, w, function()
+                local p = _getPlugin()
+                if p then p:openDashboard("todos") end
+            end, "TapStudyTodoHeader")
+        end
+        table.insert(vg, header_widget)
+
+        -- Crisp E-Ink progress bar
+        if #todos > 0 then
+            local bar_h = math.max(3, math.floor(Screen:scaleBySize(4) * scale))
+            table.insert(vg, _makeProgressBar(w, stats.percent or 0, bar_h, ink))
+            table.insert(vg, VerticalSpan:new{ width = gap })
+        end
 
         local visible_todos = {}
         for _i, t in ipairs(todos) do
@@ -655,21 +794,21 @@ local function _buildTodosWidget(w, ctx)
 
         if #todos == 0 then
             table.insert(vg, _makeTapBox(
-                _makeTextRow("\u{f046} 今日暂无待办任务（点此打开面板）", w, "smallinfofont", body_fs, ink.sub, align),
+                _makeTextRow("今日暂无待办，安心看书~", w, "smallinfofont", body_fs, ink.sub, align),
                 w,
                 function()
                     local p = _getPlugin()
-                    if p then p:openTaskMenu() end
+                    if p then p:openDashboard("todos") end
                 end,
                 "TapNasTodoEmpty"
             ))
         elseif #visible_todos == 0 then
             table.insert(vg, _makeTapBox(
-                _makeTextRow("\u{f046} 今日任务已全部完成！", w, "smallinfofont", body_fs, ink.blk, align),
+                _makeTextRow("今日任务已全部完成！", w, "smallinfofont", body_fs, ink.blk, align),
                 w,
                 function()
                     local p = _getPlugin()
-                    if p then p:openTaskMenu() end
+                    if p then p:openDashboard("todos") end
                 end,
                 "TapNasTodoDone"
             ))
@@ -678,7 +817,7 @@ local function _buildTodosWidget(w, ctx)
             for i = 1, count do
                 local t = visible_todos[i]
                 local icon = t.done and "\u{f046} " or "\u{f096} "
-                local tm = (t.time_hint and t.time_hint ~= "") and (" (" .. t.time_hint .. ")") or ""
+                local tm = (t.time_hint and t.time_hint ~= "") and (" · " .. t.time_hint) or ""
                 local row = _makeTextRow(icon .. (t.title or "") .. tm, w, "smallinfofont", body_fs, t.done and ink.sub or ink.blk, align, gap)
                 if direct_toggle and plugin then
                     local todo_ref = t
@@ -689,38 +828,45 @@ local function _buildTodosWidget(w, ctx)
                 end
                 table.insert(vg, row)
             end
-            if #visible_todos > count then
-                table.insert(vg, _makeTextRow(string.format("还有 %d 项，点底部查看全部…", #visible_todos - count), w, "x_smallinfofont", title_fs, ink.sub, align, gap))
-            end
         end
 
-        local hint_text = string.format("进度 %d/%d (%d%%) · %s",
-            stats.done or 0, stats.total or 0, stats.percent or 0,
-            direct_toggle and "点条目打卡 / 点此看全部" or "点击卡片打开面板")
-        if stale then
-            hint_text = string.format("⚠ 数据为 %s · ", state.date or "旧数据") .. hint_text
-        end
-        local footer = _makeTextRow(hint_text, w, "x_smallinfofont", title_fs, ink.sub, align)
+        -- Compact single-line footer: left opens detail page, right syncs
         if direct_toggle then
-            footer = _makeTapBox(footer, w, function()
-                local p = _getPlugin()
-                if p then p:openTaskMenu() end
-            end, "TapStudyTodoFooter")
-        end
-        table.insert(vg, footer)
-
-        -- Only on the direct-toggle layout: the parent card then has no tap
-        -- handler, so this nested tap box receives the gesture itself.
-        if direct_toggle then
-            table.insert(vg, _makeTapBox(
-                _makeTextRow(_syncHintText(state), w, "x_smallinfofont", title_fs, ink.sub, align),
-                w, _syncFromWidget, "TapStudyTodoSync"))
+            local left_lbl = (#visible_todos > max_items)
+                and string.format("全部 %d 项 →", #todos)
+                or "详情 →"
+            local right_lbl = pending > 0
+                and string.format("↻ 上传(%d)", pending)
+                or (stale and "↻ 同步" or ("↻ " .. tostring(state.server_time or "同步")))
+            local right_tw = TextWidget:new{
+                text = right_lbl,
+                face = Font:getFace("x_smallinfofont", title_fs),
+                fgcolor = ink.sub,
+            }
+            local right_w = right_tw:getSize().w + Screen:scaleBySize(4)
+            local left_w = math.max(Screen:scaleBySize(40), w - right_w - Screen:scaleBySize(6))
+            local left_tap = _makeTapBox(
+                _makeTextRow(left_lbl, left_w, "x_smallinfofont", title_fs, ink.sub, "left"),
+                left_w,
+                function()
+                    local p = _getPlugin()
+                    if p then p:openDashboard("todos") end
+                end,
+                "TapStudyTodoFooter"
+            )
+            local right_tap = _makeTapBox(right_tw, right_w, _syncFromWidget, "TapStudyTodoSync")
+            table.insert(vg, HorizontalGroup:new{
+                align = "center",
+                left_tap,
+                HorizontalSpan:new{ width = Screen:scaleBySize(6) },
+                right_tap,
+            })
         end
     end
 
     local card_tap = (not direct_toggle or not state) and function()
         local p = _getPlugin()
-        if p then p:openTaskMenu() end
+        if p then p:openDashboard("todos") end
     end or nil
 
     return _finalizeModuleWidget(vg, w, mod_id, ctx, card_tap, align)
@@ -730,8 +876,8 @@ local function _makeTodosModule()
     local mod_id = "studypanel_todos"
     local M = {
         id = mod_id,
-        name = "今日待办打卡",
-        label = "今日待办",
+        name = "YY今日待办打卡",
+        label = "YY今日待办",
         category = "extras",
         enabled_key = mod_id .. "_enabled",
         default_on = false,
@@ -808,6 +954,104 @@ local function _makeTodosModule()
 end
 
 -- ===========================================================================
+-- Widget 4: 番茄专注钟 (studypanel_pomodoro)
+-- ===========================================================================
+local function _buildPomodoroWidget(w, ctx)
+    local mod_id = "studypanel_pomodoro"
+    local pfx = ctx and ctx.pfx or "simpleui_hs_"
+    local align = _getAlign(mod_id, pfx)
+    local scale = _getScale(mod_id, ctx)
+    local ink = (ctx and ctx.ink) or { blk = Blitbuffer.COLOR_BLACK, sub = Blitbuffer.COLOR_DARK_GRAY }
+    local plugin = _getPlugin()
+
+    local title_fs = math.max(10, math.floor(Screen:scaleBySize(12) * scale))
+    local clock_fs = math.max(16, math.floor(Screen:scaleBySize(22) * scale))
+    local sub_fs = math.max(11, math.floor(Screen:scaleBySize(13) * scale))
+    local gap = math.max(2, math.floor(Screen:scaleBySize(4) * scale))
+
+    local vg = VerticalGroup:new{ align = align }
+    if not plugin then
+        table.insert(vg, _makeTextRow("\u{f017} 番茄专注钟", w, "smallinfofont", clock_fs, ink.sub, align))
+    else
+        local cnt, mins = plugin:getPomodoroTodayStats()
+        local pomo = plugin:getPomodoroRuntime()
+        local rem_sec = plugin:getPomodoroRemainingSec()
+        local right_badge = cnt > 0 and string.format("今日%d个(%d分)", cnt, mins) or "今日0个"
+        table.insert(vg, _makeCardHeader("\u{f017} 番茄专注钟", right_badge, w, title_fs, ink, gap))
+
+        local hero_text
+        local sub_text
+        if pomo.mode == "idle" or not pomo.mode then
+            local fm = plugin:getEffectivePomodoroFocusMinutes()
+            local bm = plugin:getEffectivePomodoroBreakMinutes()
+            hero_text = string.format("%02d:00", fm)
+            sub_text = (pomo.task_title and pomo.task_title ~= "")
+                and ("待专注 · " .. pomo.task_title)
+                or string.format("准备专注 · 休%d分", bm)
+        else
+            local rem_min = math.max(1, math.ceil(rem_sec / 60))
+            hero_text = string.format("%d 分钟", rem_min)
+            local phase = pomo.mode == "break" and "休息中" or "专注中"
+            if pomo.paused then phase = "已暂停" end
+            sub_text = (pomo.task_title and pomo.task_title ~= "")
+                and (phase .. " · " .. pomo.task_title)
+                or phase
+        end
+
+        table.insert(vg, _makeTextRow(hero_text, w, "smallinfofont", clock_fs, ink.blk, align, math.max(2, math.floor(gap * 0.6))))
+        table.insert(vg, _makeTextRow(sub_text, w, "x_smallinfofont", sub_fs, ink.sub, align))
+    end
+
+    return _finalizeModuleWidget(vg, w, mod_id, ctx, function()
+        local p = _getPlugin()
+        if p then p:openDashboard("pomodoro") end
+    end, align)
+end
+
+local function _makePomodoroModule()
+    local mod_id = "studypanel_pomodoro"
+    local M = {
+        id = mod_id,
+        name = "YY番茄专注钟",
+        label = "YY番茄钟",
+        category = "extras",
+        enabled_key = mod_id .. "_enabled",
+        default_on = false,
+        fills_row_height = true,
+    }
+
+    function M.getSummary()
+        local plugin = _getPlugin()
+        if plugin and plugin.getPomodoroStatusText then
+            return plugin:getPomodoroStatusText()
+        end
+        return "25分钟专注 / 5分钟休息"
+    end
+
+    function M.build(w, ctx)
+        local widget = _buildPomodoroWidget(w, ctx)
+        _last_built_sig[mod_id] = SimpleUIBridge.stateSignature(_getState())
+        return widget
+    end
+
+    M.onResume = _makeOnResume(mod_id)
+
+    function M.getHeight(ctx)
+        local w = _estimateColWidth(mod_id, ctx)
+        local widget = _buildPomodoroWidget(w, ctx)
+        local h = widget:getSize().h
+        widget:free()
+        return h
+    end
+
+    function M.getMenuItems(ctx_menu)
+        return _buildCommonMenu(mod_id, ctx_menu, {})
+    end
+
+    return M
+end
+
+-- ===========================================================================
 -- Registration & Live Refresh
 -- ===========================================================================
 function SimpleUIBridge.register(plugin_getter)
@@ -816,14 +1060,28 @@ function SimpleUIBridge.register(plugin_getter)
     local ok_qa, QA = pcall(require, "features/sui_quickactions")
     if ok_qa and QA and QA.register then
         QA.register({
+            id = "studypanel_home",
+            label = "YY学习面板",
+            icon = "nerd:F015",
+            is_in_place = true,
+            is_async_in_place = true,
+            execute = function()
+                local plugin = _getPlugin()
+                if plugin then
+                    plugin:openDashboard("overview")
+                end
+            end,
+        })
+
+        QA.register({
             id = "studypanel_tasks",
-            label = "今日任务",
+            label = "YY今日任务",
             get_label = function()
                 local state = _getState()
                 if state and state.stats then
-                    return string.format("任务 %d/%d", state.stats.done or 0, state.stats.total or 0)
+                    return string.format("YY任务 %d/%d", state.stats.done or 0, state.stats.total or 0)
                 end
-                return "今日任务"
+                return "YY今日任务"
             end,
             icon = "nerd:F046",
             is_in_place = true,
@@ -831,14 +1089,62 @@ function SimpleUIBridge.register(plugin_getter)
             execute = function()
                 local plugin = _getPlugin()
                 if plugin then
-                    plugin:openTaskMenu()
+                    plugin:openDashboard("todos")
+                end
+            end,
+        })
+
+        QA.register({
+            id = "studypanel_timetable",
+            label = "YY课程表",
+            icon = "nerd:F073",
+            is_in_place = true,
+            is_async_in_place = true,
+            execute = function()
+                local plugin = _getPlugin()
+                if plugin then
+                    plugin:openDashboard("timetable")
+                end
+            end,
+        })
+
+        QA.register({
+            id = "studypanel_pomodoro",
+            label = "YY番茄钟",
+            get_label = function()
+                local plugin = _getPlugin()
+                if plugin and plugin.getPomodoroRuntime then
+                    local pomo = plugin:getPomodoroRuntime()
+                    if pomo.mode and pomo.mode ~= "idle" then
+                        local rem_min = math.max(1, math.ceil(plugin:getPomodoroRemainingSec() / 60))
+                        local prefix = pomo.mode == "break" and "YY休" or "YY专"
+                        return string.format("%s%dm", prefix, rem_min)
+                    end
+                end
+                return "YY番茄钟"
+            end,
+            icon = "nerd:F017",
+            is_in_place = true,
+            is_async_in_place = true,
+            execute = function()
+                local plugin = _getPlugin()
+                if plugin then
+                    plugin:openDashboard("pomodoro")
                 end
             end,
         })
 
         QA.register({
             id = "studypanel_sync",
-            label = "同步计划",
+            label = "YY同步计划",
+            get_label = function()
+                local plugin = _getPlugin()
+                local pending = (plugin and plugin.getPendingCount) and plugin:getPendingCount() or 0
+                if pending > 0 then
+                    return string.format("YY待传%d", pending)
+                end
+                return "YY同步计划"
+            end,
             icon = "nerd:F021",
             is_in_place = true,
             is_async_in_place = true,
@@ -856,11 +1162,12 @@ function SimpleUIBridge.register(plugin_getter)
         Registry.register(_makeQuoteModule())
         Registry.register(_makeTimetableModule())
         Registry.register(_makeTodosModule())
+        Registry.register(_makePomodoroModule())
     end
 
     SimpleUIBridge._registered = ok_qa or ok_reg
     if SimpleUIBridge._registered then
-        logger.info("StudyPanel: registered SimpleUI QuickActions and 3 resizable Home Screen modules")
+        logger.info("StudyPanel: registered 5 SimpleUI QuickActions and 4 resizable Home Screen modules")
     end
 end
 

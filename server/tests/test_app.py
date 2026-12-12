@@ -219,3 +219,111 @@ def test_timetable_text_parse_and_bulk_import(tmp_path: Path, monkeypatch) -> No
     stu_res = client.get("/student")
     assert stu_res.status_code == 200
     assert "学生看板" in stu_res.text
+
+
+def test_offline_batch_sync_and_pomodoro(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("DEVICE_TOKEN", "dev-tok")
+    app = create_app(db_path=tmp_path / "offline_pomo.db")
+    client = TestClient(app)
+    dev_hdr = {"X-Device-Token": "dev-tok"}
+
+    # Update Pomodoro durations in settings
+    r_set = client.put(
+        "/api/settings",
+        json={"pomodoro_focus_minutes": 30, "pomodoro_break_minutes": 8},
+    )
+    assert r_set.status_code == 200
+    assert r_set.json()["pomodoro_focus_minutes"] == 30
+    assert r_set.json()["pomodoro_break_minutes"] == 8
+
+    # Create a todo and a reminder
+    todo_id = client.post("/api/todos", json={"title": "背诵古诗", "category": "学习"}).json()["id"]
+    rem_id = client.post("/api/reminders", json={"message": "休息一下眼睛"}).json()["id"]
+
+    # Unauthorized device calls must be rejected
+    assert client.post("/api/pomodoro/complete", json={"minutes": 30}).status_code == 401
+    assert client.post("/api/offline/sync", json={}).status_code == 401
+
+    # Direct pomodoro completion
+    r_pomo = client.post(
+        "/api/pomodoro/complete",
+        headers=dev_hdr,
+        json={"minutes": 30, "task_title": "背诵古诗"},
+    )
+    assert r_pomo.status_code == 200
+    assert r_pomo.json()["pomodoro"] == {"today_count": 1, "today_minutes": 30}
+
+    # Batch offline sync: 1 valid toggle + 1 missing todo, 1 valid ack + 1 missing ack, 1 offline pomodoro
+    r_sync = client.post(
+        "/api/offline/sync",
+        headers=dev_hdr,
+        json={
+            "toggles": [
+                {"id": todo_id, "done": True},
+                {"id": 999999, "done": True},
+            ],
+            "acks": [rem_id, 888888],
+            "pomodoros": [{"minutes": 25, "task_title": "数学口算"}],
+        },
+    )
+    assert r_sync.status_code == 200
+    body = r_sync.json()
+    assert body["ok"] is True
+    assert body["applied_toggles"] == 1
+    assert body["dropped_toggles"] == 1
+    assert body["applied_acks"] == 1
+    assert body["dropped_acks"] == 1
+    assert body["applied_pomodoros"] == 1
+    assert "no-store" in r_sync.headers["cache-control"]
+    assert r_sync.headers["x-studypanel-fingerprint"] == body["state"]["fingerprint"]
+
+    state = body["state"]
+    assert state["settings"]["pomodoro_focus_minutes"] == 30
+    assert state["settings"]["pomodoro_break_minutes"] == 8
+    assert state["pomodoro"] == {"today_count": 2, "today_minutes": 55}
+    assert any(t["id"] == todo_id and t["done"] is True for t in state["todos"])
+    assert not any(r["id"] == rem_id for r in state["pending_reminders"])
+
+
+def test_student_html_stays_es5_and_has_no_admin_link() -> None:
+    html = (Path(__file__).resolve().parent.parent / "app" / "static" / "student.html").read_text(encoding="utf-8")
+    assert "/admin" not in html
+    script = html.split("<script>", 1)[1].split("</script>", 1)[0]
+    for forbidden in ("const ", "let ", "=>", "`", "fetch(", "Promise"):
+        assert forbidden not in script, f"ES6+ token {forbidden!r} found in student.html"
+
+
+def test_lockscreen_themes_and_fingerprint(tmp_path: Path) -> None:
+    app = create_app(db_path=tmp_path / "themes.db")
+    client = TestClient(app)
+    client.post("/api/todos", json={"title": "完成数学口算", "category": "学习", "time_hint": "19:00"})
+    client.post("/api/pomodoro/complete", json={"minutes": 25, "task_title": "完成数学口算"})
+
+    themes_res = client.get("/api/lockscreen/themes")
+    assert themes_res.status_code == 200
+    theme_ids = [t["id"] for t in themes_res.json()]
+    assert theme_ids == ["classic", "newspaper", "notebook", "focus", "dark"]
+
+    rendered_bytes: dict[str, bytes] = {}
+    fingerprints: set[str] = set()
+    for tid in theme_ids:
+        r_set = client.put("/api/settings", json={"lockscreen_theme": tid})
+        assert r_set.status_code == 200
+        assert r_set.json()["lockscreen_theme"] == tid
+
+        st = client.get("/api/state").json()
+        fp = st["fingerprint"]
+        fingerprints.add(fp)
+
+        png_res = client.get("/api/lockscreen.png?w=600&h=800")
+        assert png_res.status_code == 200
+        assert png_res.headers["x-studypanel-theme"] == tid
+        assert png_res.headers["x-studypanel-fingerprint"] == fp
+        img = Image.open(BytesIO(png_res.content))
+        assert img.size == (600, 800)
+        assert img.mode == "L"
+        rendered_bytes[tid] = png_res.content
+
+    # Every theme produces a distinct fingerprint and distinct rendered PNG
+    assert len(fingerprints) == len(theme_ids)
+    assert len(set(rendered_bytes.values())) == len(theme_ids)

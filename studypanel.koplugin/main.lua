@@ -10,6 +10,7 @@ local Device = require("device")
 local Dispatcher = require("dispatcher")
 local InfoMessage = require("ui/widget/infomessage")
 local InputDialog = require("ui/widget/inputdialog")
+local MultiInputDialog = require("ui/widget/multiinputdialog")
 local JSON = require("json")
 local LuaSettings = require("luasettings")
 local Menu = require("ui/widget/menu")
@@ -25,6 +26,7 @@ local socket = require("socket")
 local socketutil = require("socketutil")
 local util = require("util")
 local SimpleUIBridge = require("simpleui_bridge")
+local StudyPanelDashboard = require("dashboard_ui")
 local _ = require("gettext")
 
 local StudyPanel = WidgetContainer:extend{
@@ -46,12 +48,23 @@ local StudyPanel = WidgetContainer:extend{
 local DEFAULT_SETTINGS = {
     server_url = "",
     device_token = "",
+    server_profiles = {},
     auto_sync = true,
     refresh_minutes = 2,
     rest_minutes = nil, -- nil = follow server setting; 0 = off; >0 = custom minutes
     cached_state = nil,
     pending_toggles = {},
     pending_acks = {},
+    pending_pomodoros = {},
+    pomodoro = {
+        mode = "idle",
+        paused = false,
+        focus_minutes = nil, -- nil = follow server setting
+        break_minutes = nil, -- nil = follow server setting
+        end_ts = 0,
+        remaining_sec = 0,
+        task_title = "",
+    },
     lockscreen_stale = false,
     lockscreen_synced_fp = "",
 }
@@ -157,6 +170,7 @@ function StudyPanel:loadSettings()
         end
     end
     self.settings = sanitizeForDump(saved) or {}
+    self:ensureServerProfiles()
     if migrated then
         self:saveSettings()
     end
@@ -196,6 +210,12 @@ function StudyPanel:onDispatcherRegisterActions()
         title = _("StudyPanel：立即同步"),
         general = true,
     })
+    Dispatcher:registerAction("studypanel_pomodoro", {
+        category = "none",
+        event = "StudyPanelPomodoro",
+        title = _("StudyPanel：番茄专注钟"),
+        general = true,
+    })
 end
 
 function StudyPanel:init()
@@ -222,10 +242,14 @@ function StudyPanel:init()
     self.auto_refresh_cb = function()
         self:autoRefreshTick()
     end
+    self.pomodoro_tick_cb = function()
+        self:onPomodoroTick()
+    end
 
     if self.ui.document then
         self:scheduleRestTimer()
     end
+    self:schedulePomodoroTimer()
 
     if self.settings.auto_sync and self.settings.server_url ~= "" then
         UIManager:scheduleIn(2, self.silent_sync_cb)
@@ -237,7 +261,10 @@ function StudyPanel:onCloseWidget()
     UIManager:unschedule(self.rest_timer_cb)
     UIManager:unschedule(self.silent_sync_cb)
     UIManager:unschedule(self.auto_refresh_cb)
+    UIManager:unschedule(self.pomodoro_tick_cb)
     self.active_menu = nil
+    self.active_pomodoro_menu = nil
+    self.active_dashboard = nil
     if StudyPanel.active_instance == self then
         StudyPanel.active_instance = nil
     end
@@ -254,6 +281,11 @@ end
 
 function StudyPanel:onStudyPanelSyncNow()
     self:manualSync()
+    return true
+end
+
+function StudyPanel:onStudyPanelPomodoro()
+    self:openPomodoroMenu()
     return true
 end
 
@@ -433,6 +465,9 @@ function StudyPanel:reconcileLockscreen(server_fp)
     if self.active_menu then
         self:refreshTaskMenu(self.active_menu)
     end
+    if self.active_dashboard then
+        self.active_dashboard:refreshView()
+    end
     -- Widget repaint is left to the caller's signature check against
     -- `cached_state` (now the fresh snapshot), so there is only one repaint.
     logger.info("StudyPanel: adopted a newer server snapshot while downloading the lockscreen")
@@ -470,12 +505,111 @@ function StudyPanel:downloadLockscreen(block_timeout, total_timeout, expected_fp
     return false, last_err, nil
 end
 
+function StudyPanel:getPendingCount()
+    if not self.settings then return 0 end
+    return #(self.settings.pending_toggles or {})
+        + #(self.settings.pending_acks or {})
+        + #(self.settings.pending_pomodoros or {})
+end
+
+function StudyPanel:pruneStalePendingToggles(today_str)
+    if not today_str or today_str == "" then return end
+    local list = self.settings.pending_toggles or {}
+    if #list == 0 then return end
+    local kept = {}
+    for _i, op in ipairs(list) do
+        if not op.date or op.date == "" or op.date == today_str then
+            table.insert(kept, op)
+        end
+    end
+    if #kept ~= #list then
+        self.settings.pending_toggles = kept
+        self:saveSettings()
+    end
+end
+
+function StudyPanel:reapplyPendingToState(state)
+    if type(state) ~= "table" then return end
+    self:pruneStalePendingToggles(state.date)
+
+    local toggles = self.settings.pending_toggles or {}
+    if #toggles > 0 and type(state.todos) == "table" then
+        for _i, op in ipairs(toggles) do
+            for _j, t in ipairs(state.todos) do
+                if t.id == op.id then
+                    t.done = op.done and true or false
+                    break
+                end
+            end
+        end
+        local done_cnt = 0
+        for _i, t in ipairs(state.todos) do
+            if t.done then done_cnt = done_cnt + 1 end
+        end
+        state.stats = {
+            total = #state.todos,
+            done = done_cnt,
+            percent = #state.todos > 0 and math.floor(done_cnt * 100 / #state.todos + 0.5) or 0,
+        }
+    end
+
+    local pomos = self.settings.pending_pomodoros or {}
+    if #pomos > 0 then
+        state.pomodoro = state.pomodoro or { today_count = 0, today_minutes = 0 }
+        for _i, p in ipairs(pomos) do
+            if not p.session_date or p.session_date == "" or p.session_date == state.date then
+                state.pomodoro.today_count = (tonumber(state.pomodoro.today_count) or 0) + 1
+                state.pomodoro.today_minutes = (tonumber(state.pomodoro.today_minutes) or 0) + (tonumber(p.minutes) or 25)
+            end
+        end
+    end
+end
+
+local function isPermanentHttpError(err)
+    local s = tostring(err or "")
+    return s == "HTTP 404" or s == "HTTP 400" or s == "HTTP 422"
+end
+
 function StudyPanel:flushOfflineQueues()
-    if #self.settings.pending_toggles > 0 then
+    local toggles = self.settings.pending_toggles or {}
+    local acks = self.settings.pending_acks or {}
+    local pomos = self.settings.pending_pomodoros or {}
+    if #toggles == 0 and #acks == 0 and #pomos == 0 then
+        return nil
+    end
+
+    -- Prefer single-roundtrip batch sync on modern servers.
+    local payload_toggles = {}
+    for _i, op in ipairs(toggles) do
+        table.insert(payload_toggles, { id = op.id, done = op.done and true or false })
+    end
+    local ok_batch, res_or_err = self:httpJson("POST", "/api/offline/sync", {
+        toggles = payload_toggles,
+        acks = acks,
+        pomodoros = pomos,
+    }, 3, 6)
+    if ok_batch and type(res_or_err) == "table" then
+        self.settings.pending_toggles = {}
+        self.settings.pending_acks = {}
+        self.settings.pending_pomodoros = {}
+        self:saveSettings()
+        if type(res_or_err.state) == "table" then
+            return res_or_err.state
+        end
+        return nil
+    end
+
+    -- Only fall back to legacy per-item endpoints if the server does not have
+    -- /api/offline/sync yet (HTTP 404); on network errors keep queues intact.
+    if tostring(res_or_err or "") ~= "HTTP 404" then
+        return nil
+    end
+
+    if #toggles > 0 then
         local remaining = {}
-        for _i, op in ipairs(self.settings.pending_toggles) do
-            local ok = self:httpJson("POST", "/api/todos/" .. tostring(op.id) .. "/toggle", { done = op.done }, 2, 4)
-            if not ok then
+        for _i, op in ipairs(toggles) do
+            local ok, err = self:httpJson("POST", "/api/todos/" .. tostring(op.id) .. "/toggle", { done = op.done }, 2, 4)
+            if not ok and not isPermanentHttpError(err) then
                 table.insert(remaining, op)
             end
         end
@@ -483,17 +617,30 @@ function StudyPanel:flushOfflineQueues()
         self:saveSettings()
     end
 
-    if #self.settings.pending_acks > 0 then
+    if #acks > 0 then
         local remaining_acks = {}
-        for _i, rem_id in ipairs(self.settings.pending_acks) do
-            local ok = self:httpJson("POST", "/api/reminders/" .. tostring(rem_id) .. "/ack", nil, 2, 4)
-            if not ok then
+        for _i, rem_id in ipairs(acks) do
+            local ok, err = self:httpJson("POST", "/api/reminders/" .. tostring(rem_id) .. "/ack", nil, 2, 4)
+            if not ok and not isPermanentHttpError(err) then
                 table.insert(remaining_acks, rem_id)
             end
         end
         self.settings.pending_acks = remaining_acks
         self:saveSettings()
     end
+
+    if #pomos > 0 then
+        local remaining_pomos = {}
+        for _i, p in ipairs(pomos) do
+            local ok, err = self:httpJson("POST", "/api/pomodoro/complete", p, 2, 4)
+            if not ok and not isPermanentHttpError(err) then
+                table.insert(remaining_pomos, p)
+            end
+        end
+        self.settings.pending_pomodoros = remaining_pomos
+        self:saveSettings()
+    end
+    return nil
 end
 
 function StudyPanel:syncAll(interactive, refresh_lockscreen, block_timeout, total_timeout)
@@ -510,9 +657,14 @@ function StudyPanel:syncAll(interactive, refresh_lockscreen, block_timeout, tota
     end
     self._sync_in_flight = true
 
-    self:flushOfflineQueues()
-    local ok, data_or_err = self:httpJson("GET", "/api/state", nil,
-        block_timeout or 3, total_timeout or 6)
+    local batch_state = self:flushOfflineQueues()
+    local ok, data_or_err
+    if type(batch_state) == "table" then
+        ok, data_or_err = true, batch_state
+    else
+        ok, data_or_err = self:httpJson("GET", "/api/state", nil,
+            block_timeout or 3, total_timeout or 6)
+    end
     if not ok then
         self._sync_in_flight = false
         logger.warn("StudyPanel: sync failed:", data_or_err)
@@ -527,6 +679,7 @@ function StudyPanel:syncAll(interactive, refresh_lockscreen, block_timeout, tota
     self._sync_in_flight = false
 
     local previous_sig = SimpleUIBridge.stateSignature(self.settings.cached_state)
+    self:reapplyPendingToState(data_or_err)
     self.settings.cached_state = data_or_err
     local state_fp = data_or_err.fingerprint
     StudyPanel.last_global_sync_ts = os.time()
@@ -558,6 +711,9 @@ function StudyPanel:syncAll(interactive, refresh_lockscreen, block_timeout, tota
     if self.active_menu then
         self:refreshTaskMenu(self.active_menu)
     end
+    if self.active_dashboard then
+        self.active_dashboard:refreshView()
+    end
 
     -- A background poll that returned identical data must not repaint e-ink.
     -- Compare against `cached_state`: downloading the lockscreen may have
@@ -584,6 +740,9 @@ function StudyPanel:healLockscreen(block_timeout, total_timeout)
     self:saveSettings()
     if self.active_menu then
         self:refreshTaskMenu(self.active_menu)
+    end
+    if self.active_dashboard then
+        self.active_dashboard:refreshView()
     end
     return ok, info
 end
@@ -659,7 +818,7 @@ function StudyPanel:autoRefreshTick()
 
     local state = self.settings.cached_state
     local stale = SimpleUIBridge.isStateStale(state)
-    local pending = #(self.settings.pending_toggles or {}) + #(self.settings.pending_acks or {})
+    local pending = self:getPendingCount()
 
     if not NetworkMgr:isConnected() then
         -- Repaint once on going stale so the cards can show the stale hint.
@@ -825,6 +984,7 @@ function StudyPanel:onResume()
     if self.ui.document then
         self:scheduleRestTimer()
     end
+    self:schedulePomodoroTimer()
     if self.settings.auto_sync and self.settings.server_url ~= "" then
         UIManager:unschedule(self.silent_sync_cb)
         UIManager:scheduleIn(1.5, self.silent_sync_cb)
@@ -835,6 +995,7 @@ end
 function StudyPanel:onSuspend()
     UIManager:unschedule(self.rest_timer_cb)
     UIManager:unschedule(self.auto_refresh_cb)
+    UIManager:unschedule(self.pomodoro_tick_cb)
     if self.settings.auto_sync and self.settings.server_url ~= "" and NetworkMgr:isConnected() then
         local now = os.time()
         -- NOTE: KOReader draws the sleep screen *after* broadcasting "Suspend",
@@ -863,6 +1024,389 @@ function StudyPanel:onNetworkConnected()
         UIManager:scheduleIn(1, self.silent_sync_cb)
     end
     self:scheduleAutoRefresh()
+end
+
+-- --- Pomodoro Focus Timer ---
+
+function StudyPanel:getPomodoroRuntime()
+    if type(self.settings.pomodoro) ~= "table" then
+        self.settings.pomodoro = {
+            mode = "idle",
+            paused = false,
+            focus_minutes = nil,
+            break_minutes = nil,
+            end_ts = 0,
+            remaining_sec = 0,
+            task_title = "",
+        }
+    end
+    return self.settings.pomodoro
+end
+
+function StudyPanel:getEffectivePomodoroFocusMinutes()
+    local pomo = self:getPomodoroRuntime()
+    if pomo.focus_minutes ~= nil then
+        return math.max(5, tonumber(pomo.focus_minutes) or 25)
+    end
+    local state = self.settings.cached_state
+    if state and state.settings and state.settings.pomodoro_focus_minutes ~= nil then
+        return math.max(5, tonumber(state.settings.pomodoro_focus_minutes) or 25)
+    end
+    return 25
+end
+
+function StudyPanel:getEffectivePomodoroBreakMinutes()
+    local pomo = self:getPomodoroRuntime()
+    if pomo.break_minutes ~= nil then
+        return math.max(1, tonumber(pomo.break_minutes) or 5)
+    end
+    local state = self.settings.cached_state
+    if state and state.settings and state.settings.pomodoro_break_minutes ~= nil then
+        return math.max(1, tonumber(state.settings.pomodoro_break_minutes) or 5)
+    end
+    return 5
+end
+
+function StudyPanel:getPomodoroRemainingSec()
+    local pomo = self:getPomodoroRuntime()
+    if pomo.mode == "idle" or not pomo.mode then
+        return self:getEffectivePomodoroFocusMinutes() * 60
+    end
+    if pomo.paused then
+        return math.max(0, tonumber(pomo.remaining_sec) or 0)
+    end
+    local rem = (tonumber(pomo.end_ts) or 0) - os.time()
+    return rem > 0 and rem or 0
+end
+
+function StudyPanel:getPomodoroTodayStats()
+    local state = self.settings.cached_state
+    local today = (state and state.date) or os.date("%Y-%m-%d")
+    local count = (state and state.pomodoro and tonumber(state.pomodoro.today_count)) or 0
+    local minutes = (state and state.pomodoro and tonumber(state.pomodoro.today_minutes)) or 0
+    if state and state.date ~= today then
+        count = 0
+        minutes = 0
+    end
+    return count, minutes
+end
+
+function StudyPanel:getPomodoroStatusText()
+    local pomo = self:getPomodoroRuntime()
+    local focus_m = self:getEffectivePomodoroFocusMinutes()
+    local break_m = self:getEffectivePomodoroBreakMinutes()
+    if pomo.mode == "idle" or not pomo.mode then
+        return string.format("准备专注 (%d分 / 休%d分)", focus_m, break_m)
+    end
+    local rem_min = math.max(1, math.ceil(self:getPomodoroRemainingSec() / 60))
+    if pomo.paused then
+        local label = pomo.mode == "break" and "休息已暂停" or "专注已暂停"
+        return string.format("%s · 剩 %d 分钟", label, rem_min)
+    end
+    if pomo.mode == "break" then
+        return string.format("休息中 · 还剩 %d 分钟", rem_min)
+    end
+    return string.format("专注中 · 还剩 %d 分钟", rem_min)
+end
+
+function StudyPanel:schedulePomodoroTimer()
+    if self.pomodoro_tick_cb then
+        UIManager:unschedule(self.pomodoro_tick_cb)
+    end
+    local pomo = self:getPomodoroRuntime()
+    if pomo.mode == "idle" or not pomo.mode or pomo.paused then
+        return
+    end
+    local rem = self:getPomodoroRemainingSec()
+    if rem <= 0 then
+        UIManager:scheduleIn(0.2, self.pomodoro_tick_cb)
+        return
+    end
+    -- Low-flash cadence: repaint SimpleUI/dashboard once per minute while visible;
+    -- while reading a book, sleep until exact expiry.
+    local wait_sec = rem
+    if self.active_dashboard or SimpleUIBridge.isScreenVisible() then
+        wait_sec = math.min(60, rem)
+    end
+    UIManager:scheduleIn(math.max(1, wait_sec), self.pomodoro_tick_cb)
+end
+
+function StudyPanel:recordPomodoroComplete(minutes, task_title)
+    local today_str = (self.settings.cached_state and self.settings.cached_state.date) or os.date("%Y-%m-%d")
+    local state = self.settings.cached_state
+    if state then
+        state.pomodoro = state.pomodoro or { today_count = 0, today_minutes = 0 }
+        state.pomodoro.today_count = (tonumber(state.pomodoro.today_count) or 0) + 1
+        state.pomodoro.today_minutes = (tonumber(state.pomodoro.today_minutes) or 0) + minutes
+    end
+
+    local payload = {
+        minutes = minutes,
+        task_title = task_title or "",
+        session_date = today_str,
+    }
+    local synced = false
+    if NetworkMgr:isConnected() and self.settings.server_url ~= "" then
+        local ok, res = self:httpJson("POST", "/api/pomodoro/complete", payload, 2, 4)
+        if ok then
+            synced = true
+            if state and type(res) == "table" and type(res.pomodoro) == "table" then
+                state.pomodoro = res.pomodoro
+            end
+        end
+    end
+    if not synced then
+        self.settings.pending_pomodoros = self.settings.pending_pomodoros or {}
+        table.insert(self.settings.pending_pomodoros, payload)
+    end
+    self:saveSettings()
+end
+
+function StudyPanel:onPomodoroTick()
+    local pomo = self:getPomodoroRuntime()
+    if pomo.mode == "idle" or not pomo.mode or pomo.paused then
+        return
+    end
+    local rem = self:getPomodoroRemainingSec()
+    if rem > 0 then
+        if SimpleUIBridge.isScreenVisible() then
+            SimpleUIBridge.refresh()
+        end
+        if self.active_pomodoro_menu then
+            self:refreshPomodoroMenu(self.active_pomodoro_menu)
+        end
+        if self.active_dashboard then
+            self.active_dashboard:refreshView()
+        end
+        self:schedulePomodoroTimer()
+        return
+    end
+
+    local finished_mode = pomo.mode
+    local finished_mins = self:getEffectivePomodoroFocusMinutes()
+    local break_mins = self:getEffectivePomodoroBreakMinutes()
+    local finished_task = pomo.task_title or ""
+
+    pomo.mode = "idle"
+    pomo.paused = false
+    pomo.end_ts = 0
+    pomo.remaining_sec = finished_mins * 60
+    self:saveSettings()
+
+    if finished_mode == "focus" then
+        self:recordPomodoroComplete(finished_mins, finished_task)
+    end
+
+    SimpleUIBridge.refresh()
+    if self.active_pomodoro_menu then
+        self:refreshPomodoroMenu(self.active_pomodoro_menu)
+    end
+    if self.active_dashboard then
+        self.active_dashboard:refreshView()
+    end
+
+    if finished_mode == "focus" then
+        local task_note = finished_task ~= "" and ("（" .. finished_task .. "）") or ""
+        local box
+        box = ConfirmBox:new{
+            text = string.format("专注 %d 分钟完成%s！太棒啦，起来远眺休息 %d 分钟吧~", finished_mins, task_note, break_mins),
+            ok_text = string.format("开始休息 %d 分钟", break_mins),
+            cancel_text = _("先到这里"),
+            ok_callback = function()
+                self:startPomodoro("break", finished_task)
+            end,
+        }
+        UIManager:show(box)
+    else
+        local box
+        box = ConfirmBox:new{
+            text = string.format("休息 %d 分钟结束啦，准备开始下一轮 %d 分钟专注吗？", break_mins, finished_mins),
+            ok_text = _("再来一个番茄"),
+            cancel_text = _("先休息"),
+            ok_callback = function()
+                self:startPomodoro("focus", finished_task)
+            end,
+        }
+        UIManager:show(box)
+    end
+end
+
+function StudyPanel:startPomodoro(mode, task_title)
+    local pomo = self:getPomodoroRuntime()
+    local target_mode = (mode == "break") and "break" or "focus"
+    local mins = target_mode == "break"
+        and self:getEffectivePomodoroBreakMinutes()
+        or self:getEffectivePomodoroFocusMinutes()
+    pomo.mode = target_mode
+    pomo.paused = false
+    pomo.remaining_sec = mins * 60
+    pomo.end_ts = os.time() + mins * 60
+    if task_title ~= nil then
+        pomo.task_title = tostring(task_title)
+    end
+    self:saveSettings()
+    self:schedulePomodoroTimer()
+    SimpleUIBridge.refresh()
+    if self.active_pomodoro_menu then
+        self:refreshPomodoroMenu(self.active_pomodoro_menu)
+    end
+    if self.active_dashboard then
+        self.active_dashboard:refreshView()
+    end
+end
+
+function StudyPanel:pauseResumePomodoro()
+    local pomo = self:getPomodoroRuntime()
+    if pomo.mode == "idle" or not pomo.mode then
+        self:startPomodoro("focus")
+        return
+    end
+    if pomo.paused then
+        pomo.paused = false
+        local rem = math.max(1, tonumber(pomo.remaining_sec) or (self:getEffectivePomodoroFocusMinutes() * 60))
+        pomo.end_ts = os.time() + rem
+    else
+        pomo.remaining_sec = self:getPomodoroRemainingSec()
+        pomo.paused = true
+        pomo.end_ts = 0
+    end
+    self:saveSettings()
+    self:schedulePomodoroTimer()
+    SimpleUIBridge.refresh()
+    if self.active_pomodoro_menu then
+        self:refreshPomodoroMenu(self.active_pomodoro_menu)
+    end
+    if self.active_dashboard then
+        self.active_dashboard:refreshView()
+    end
+end
+
+function StudyPanel:resetPomodoro()
+    local pomo = self:getPomodoroRuntime()
+    pomo.mode = "idle"
+    pomo.paused = false
+    pomo.end_ts = 0
+    pomo.remaining_sec = self:getEffectivePomodoroFocusMinutes() * 60
+    self:saveSettings()
+    self:schedulePomodoroTimer()
+    SimpleUIBridge.refresh()
+    if self.active_pomodoro_menu then
+        self:refreshPomodoroMenu(self.active_pomodoro_menu)
+    end
+    if self.active_dashboard then
+        self.active_dashboard:refreshView()
+    end
+end
+
+function StudyPanel:buildPomodoroMenuItems()
+    local pomo = self:getPomodoroRuntime()
+    local focus_m = self:getEffectivePomodoroFocusMinutes()
+    local break_m = self:getEffectivePomodoroBreakMinutes()
+    local cnt, mins = self:getPomodoroTodayStats()
+    local title = "番茄专注钟"
+    local subtitle = string.format("%s · 今日 %d 个 (%d分钟)", self:getPomodoroStatusText(), cnt, mins)
+    local items = {}
+
+    if pomo.mode == "idle" or not pomo.mode then
+        table.insert(items, {
+            text = string.format("开始专注（%d 分钟）", focus_m),
+            bold = true,
+            pomo_action = "start_focus",
+        })
+        table.insert(items, {
+            text = string.format("开始休息（%d 分钟）", break_m),
+            pomo_action = "start_break",
+        })
+    else
+        table.insert(items, {
+            text = pomo.paused and "继续倒计时" or "暂停倒计时",
+            bold = true,
+            pomo_action = "pause_resume",
+        })
+        table.insert(items, {
+            text = pomo.mode == "break"
+                and string.format("切回专注（%d 分钟）", focus_m)
+                or string.format("切到休息（%d 分钟）", break_m),
+            pomo_action = pomo.mode == "break" and "start_focus" or "start_break",
+        })
+        table.insert(items, {
+            text = "重置番茄钟",
+            pomo_action = "reset",
+        })
+    end
+
+    -- Bind an undone task for focus context
+    local state = self.settings.cached_state
+    if state and type(state.todos) == "table" and #state.todos > 0 then
+        local current_task = pomo.task_title or ""
+        table.insert(items, {
+            text = current_task ~= ""
+                and ("当前专注任务：" .. current_task .. "（点此取消绑定）")
+                or "自由专注（点下方任务可绑定专注）",
+            dim = current_task == "",
+            pomo_action = "clear_task",
+        })
+        for _i, t in ipairs(state.todos) do
+            if not t.done then
+                table.insert(items, {
+                    text = "  专注此项：" .. tostring(t.title or ""),
+                    mandatory = (t.title == current_task) and "当前" or nil,
+                    pomo_action = "bind_task",
+                    task_title = tostring(t.title or ""),
+                })
+            end
+        end
+    end
+
+    local presets = {
+        { label = "专注时长：跟随服务端设置", val = nil },
+        { label = "专注时长：15 分钟（轻量）", val = 15 },
+        { label = "专注时长：25 分钟（标准）", val = 25 },
+        { label = "专注时长：40 分钟（深度）", val = 40 },
+    }
+    for _i, pr in ipairs(presets) do
+        local is_cur = (pomo.focus_minutes == pr.val)
+        table.insert(items, {
+            text = pr.label,
+            mandatory = is_cur and "✓" or nil,
+            pomo_action = "set_focus",
+            focus_val = pr.val,
+        })
+    end
+
+    return items, title, subtitle
+end
+
+function StudyPanel:refreshPomodoroMenu(menu_self)
+    local items, title, subtitle = self:buildPomodoroMenuItems()
+    menu_self:switchItemTable(title, items, -1, nil, subtitle)
+end
+
+function StudyPanel:openDashboard(initial_tab)
+    local tab = initial_tab or "overview"
+    if NetworkMgr:isConnected() and self.settings.auto_sync and self.settings.server_url ~= "" then
+        if (os.time() - StudyPanel.last_global_sync_ts) > 10 then
+            self:syncAll(false, true)
+        end
+    end
+    if self.active_dashboard then
+        self.active_dashboard:switchTab(tab)
+        return
+    end
+    local dash = StudyPanelDashboard:new{
+        plugin = self,
+        active_tab = tab,
+        close_callback = function()
+            self.active_dashboard = nil
+        end,
+    }
+    self.active_dashboard = dash
+    UIManager:show(dash)
+    self:schedulePomodoroTimer()
+end
+
+function StudyPanel:openPomodoroMenu()
+    self:openDashboard("pomodoro")
 end
 
 -- --- Interactive UI: Task Menu & Timetable Viewer ---
@@ -913,12 +1457,7 @@ function StudyPanel:buildSummaryText(state)
 end
 
 function StudyPanel:showTimetableViewer()
-    local state = self.settings.cached_state
-    local tv = TextViewer:new{
-        title = _("课程表与家长鼓励语"),
-        text = self:buildSummaryText(state),
-    }
-    UIManager:show(tv)
+    self:openDashboard("timetable")
 end
 
 function StudyPanel:toggleTodoItem(todo, menu_self)
@@ -957,16 +1496,18 @@ function StudyPanel:toggleTodoItem(todo, menu_self)
 
     if not synced then
         -- Coalesce pending toggle for same id
+        local today_str = (state and state.date) or os.date("%Y-%m-%d")
         local updated_existing = false
         for _i, op in ipairs(self.settings.pending_toggles) do
             if op.id == todo.id then
                 op.done = new_done
+                op.date = today_str
                 updated_existing = true
                 break
             end
         end
         if not updated_existing then
-            table.insert(self.settings.pending_toggles, { id = todo.id, done = new_done })
+            table.insert(self.settings.pending_toggles, { id = todo.id, done = new_done, date = today_str })
         end
         self:saveSettings()
     end
@@ -1038,10 +1579,17 @@ function StudyPanel:buildTaskMenuItems()
         end
     end
 
-    local pending_cnt = #self.settings.pending_toggles
+    local pomo_cnt, pomo_mins = self:getPomodoroTodayStats()
+    table.insert(items, {
+        text = "\u{f017} 番茄专注钟：" .. self:getPomodoroStatusText(),
+        mandatory = string.format("今日%d个(%d分)", pomo_cnt, pomo_mins),
+        action_type = "pomodoro",
+    })
+
+    local pending_cnt = self:getPendingCount()
     local sync_label
     if pending_cnt > 0 then
-        sync_label = string.format("\u{f021} 同步数据并上传离线打卡 (%d)", pending_cnt)
+        sync_label = string.format("\u{f021} 同步数据并上传离线队列 (%d)", pending_cnt)
     elseif self.settings.lockscreen_stale then
         sync_label = "\u{f021} ⚠ 锁屏图片未更新，点此重新同步"
     else
@@ -1083,52 +1631,7 @@ function StudyPanel:refreshTaskMenu(menu_self)
 end
 
 function StudyPanel:openTaskMenu()
-    if NetworkMgr:isConnected() and self.settings.auto_sync and self.settings.server_url ~= "" then
-        if (os.time() - StudyPanel.last_global_sync_ts) > 10 then
-            self:syncAll(false, true)
-        end
-    end
-
-    local items, title, subtitle = self:buildTaskMenuItems()
-    local menu
-    menu = Menu:new{
-        title = title,
-        subtitle = subtitle,
-        item_table = items,
-        covers_fullscreen = true,
-        is_borderless = true,
-        is_popout = false,
-        title_bar_fm_style = true,
-        items_max_lines = 2,
-        onMenuSelect = function(menu_self, item)
-            if item.action_type == "toggle_todo" and item.todo then
-                self:toggleTodoItem(item.todo, menu_self)
-            elseif item.action_type == "viewer" then
-                self:showTimetableViewer()
-            elseif item.action_type == "sync" then
-                NetworkMgr:runWhenConnected(function()
-                    local ok, lockscreen_ok, lockscreen_err = self:syncAll(true, true)
-                    self:refreshTaskMenu(menu_self)
-                    if ok and lockscreen_ok == false then
-                        UIManager:show(InfoMessage:new{
-                            text = _("数据已同步，但锁屏图片未更新：") .. tostring(lockscreen_err or "下载失败"),
-                            timeout = 4,
-                        })
-                    end
-                end)
-            elseif item.action_type == "config_url" then
-                UIManager:close(menu_self)
-                self:promptServerUrl()
-            elseif item.action_type == "bind_screensaver" then
-                self:applyAsScreensaver()
-            end
-        end,
-        close_callback = function()
-            self.active_menu = nil
-        end,
-    }
-    self.active_menu = menu
-    UIManager:show(menu)
+    self:openDashboard("todos")
 end
 
 -- --- Settings & Configuration ---
@@ -1164,13 +1667,175 @@ function StudyPanel:applyAsScreensaver()
     UIManager:show(InfoMessage:new{ text = msg, timeout = 5 })
 end
 
-function StudyPanel:promptServerUrl()
+-- --- Server Profiles (Multi-Server Quick Switch) ---
+
+local function defaultProfileName(url)
+    local host = tostring(url or ""):match("^https?://([^/]+)")
+    return (host and host ~= "") and host or "服务器"
+end
+
+function StudyPanel:ensureServerProfiles()
+    if type(self.settings.server_profiles) ~= "table" then
+        self.settings.server_profiles = {}
+    end
+    local cur_url = normalizeUrl(self.settings.server_url or "")
+    if cur_url ~= "" then
+        local found = false
+        for _i, p in ipairs(self.settings.server_profiles) do
+            if normalizeUrl(p.url or "") == cur_url then
+                found = true
+                break
+            end
+        end
+        if not found then
+            table.insert(self.settings.server_profiles, {
+                name = defaultProfileName(cur_url),
+                url = cur_url,
+                token = self.settings.device_token or "",
+            })
+        end
+    end
+end
+
+function StudyPanel:upsertServerProfile(name, url, token)
+    local clean_url = normalizeUrl(url)
+    if clean_url == "" then return end
+    local clean_name = tostring(name or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    if clean_name == "" then
+        clean_name = defaultProfileName(clean_url)
+    end
+    local clean_tok = tostring(token or ""):gsub("^%s+", ""):gsub("%s+$", "")
+    self:ensureServerProfiles()
+    for _i, p in ipairs(self.settings.server_profiles) do
+        if normalizeUrl(p.url or "") == clean_url then
+            p.name = clean_name
+            p.url = clean_url
+            p.token = clean_tok
+            return
+        end
+    end
+    table.insert(self.settings.server_profiles, {
+        name = clean_name,
+        url = clean_url,
+        token = clean_tok,
+    })
+end
+
+function StudyPanel:selectServerProfile(idx)
+    self:ensureServerProfiles()
+    local prof = self.settings.server_profiles[idx]
+    if not prof or not prof.url or prof.url == "" then return end
+    self.settings.server_url = normalizeUrl(prof.url)
+    self.settings.device_token = prof.token or ""
+    self.settings.lockscreen_stale = true
+    self.settings.lockscreen_synced_fp = ""
+    StudyPanel.auto_sync_fail_until = 0
+    StudyPanel.auto_sync_fail_count = 0
+    self:saveSettings()
+    if G_reader_settings then G_reader_settings:flush() end
+    if self.active_dashboard then
+        self.active_dashboard:refreshView()
+    end
+    self:manualSync()
+end
+
+function StudyPanel:deleteServerProfile(idx)
+    self:ensureServerProfiles()
+    if idx < 1 or idx > #self.settings.server_profiles then return end
+    table.remove(self.settings.server_profiles, idx)
+    self:saveSettings()
+    if self.active_dashboard then
+        self.active_dashboard:refreshView()
+    end
+end
+
+function StudyPanel:promptAddServerProfile()
     local dialog
-    dialog = InputDialog:new{
-        title = _("设置服务器地址"),
-        input = self.settings.server_url ~= "" and self.settings.server_url or "http://192.168.1.10:8686",
-        input_hint = "http://你的服务器IP:8686",
-        description = _("填写 StudyPanel 服务的访问地址（如 http://192.168.1.10:8686，不加末尾斜杠）。"),
+    dialog = MultiInputDialog:new{
+        title = _("新增服务器配置"),
+        fields = {
+            {
+                text = "",
+                hint = _("名称（如：本地测试 / 家中NAS）"),
+            },
+            {
+                text = "http://",
+                hint = _("地址（如：http://192.168.1.10:8686）"),
+            },
+            {
+                text = "",
+                hint = _("设备令牌 DEVICE_TOKEN（可选，无则留空）"),
+            },
+        },
+        buttons = {
+            {
+                {
+                    text = _("取消"),
+                    id = "close",
+                    callback = function() UIManager:close(dialog) end,
+                },
+                {
+                    text = _("保存并切换"),
+                    is_enter_default = true,
+                    callback = function()
+                        local fields = dialog:getFields()
+                        local name = fields[1] or ""
+                        local url = normalizeUrl(fields[2] or "")
+                        local tok = (fields[3] or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        UIManager:close(dialog)
+                        if url == "" or url == "http://" or url == "https://" then
+                            UIManager:show(InfoMessage:new{ text = _("请输入有效的服务器地址"), timeout = 3 })
+                            return
+                        end
+                        self:upsertServerProfile(name, url, tok)
+                        self.settings.server_url = url
+                        self.settings.device_token = tok
+                        self.settings.lockscreen_stale = true
+                        self.settings.lockscreen_synced_fp = ""
+                        self:saveSettings()
+                        if G_reader_settings then G_reader_settings:flush() end
+                        if self.active_dashboard then
+                            self.active_dashboard:refreshView()
+                        end
+                        self:manualSync()
+                    end,
+                },
+            },
+        },
+    }
+    UIManager:show(dialog)
+    dialog:onShowKeyboard()
+end
+
+function StudyPanel:promptServerUrl()
+    self:ensureServerProfiles()
+    local cur_url = normalizeUrl(self.settings.server_url or "")
+    local active_idx = nil
+    local cur_name = ""
+    for i, p in ipairs(self.settings.server_profiles) do
+        if normalizeUrl(p.url or "") == cur_url and cur_url ~= "" then
+            active_idx = i
+            cur_name = p.name or ""
+            break
+        end
+    end
+    local dialog
+    dialog = MultiInputDialog:new{
+        title = _("编辑当前服务器"),
+        fields = {
+            {
+                text = cur_name,
+                hint = _("别名（如：本地测试 / 家中NAS）"),
+            },
+            {
+                text = cur_url ~= "" and cur_url or "http://192.168.1.10:8686",
+                hint = _("地址（如：http://192.168.1.10:8686）"),
+            },
+            {
+                text = self.settings.device_token or "",
+                hint = _("设备令牌 DEVICE_TOKEN（可选，无则留空）"),
+            },
+        },
         buttons = {
             {
                 {
@@ -1182,13 +1847,35 @@ function StudyPanel:promptServerUrl()
                     text = _("保存并同步"),
                     is_enter_default = true,
                     callback = function()
-                        self.settings.server_url = normalizeUrl(dialog:getInputText())
+                        local fields = dialog:getFields()
+                        local new_name = (fields[1] or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        local new_url = normalizeUrl(fields[2] or "")
+                        local new_tok = (fields[3] or ""):gsub("^%s+", ""):gsub("%s+$", "")
+                        UIManager:close(dialog)
+                        if new_url == "" or new_url == "http://" or new_url == "https://" then
+                            UIManager:show(InfoMessage:new{ text = _("请输入有效的服务器地址"), timeout = 3 })
+                            return
+                        end
+                        if new_name == "" then
+                            new_name = defaultProfileName(new_url)
+                        end
+                        if active_idx and self.settings.server_profiles[active_idx] then
+                            self.settings.server_profiles[active_idx].name = new_name
+                            self.settings.server_profiles[active_idx].url = new_url
+                            self.settings.server_profiles[active_idx].token = new_tok
+                        else
+                            self:upsertServerProfile(new_name, new_url, new_tok)
+                        end
+                        self.settings.server_url = new_url
+                        self.settings.device_token = new_tok
+                        self.settings.lockscreen_stale = true
+                        self.settings.lockscreen_synced_fp = ""
                         self:saveSettings()
                         if G_reader_settings then G_reader_settings:flush() end
-                        UIManager:close(dialog)
-                        if self.settings.server_url ~= "" then
-                            self:manualSync()
+                        if self.active_dashboard then
+                            self.active_dashboard:refreshView()
                         end
+                        self:manualSync()
                     end,
                 },
             },
@@ -1234,21 +1921,35 @@ function StudyPanel:addToMainMenu(menu_items)
         sorting_hint = "tools",
         sub_item_table = {
             {
-                text_func = function()
-                    local state = self.settings.cached_state
-                    if state and state.stats then
-                        return string.format("打开今日任务 (%d/%d)", state.stats.done or 0, state.stats.total or 0)
-                    end
-                    return _("打开今日任务（可打卡）")
-                end,
+                text = _("打开 StudyPanel 详情面板"),
                 callback = function()
-                    self:openTaskMenu()
+                    self:openDashboard("overview")
                 end,
             },
             {
-                text = _("查看课程表与鼓励语"),
+                text_func = function()
+                    local state = self.settings.cached_state
+                    if state and state.stats then
+                        return string.format("今日任务打卡 (%d/%d)", state.stats.done or 0, state.stats.total or 0)
+                    end
+                    return _("今日任务打卡")
+                end,
                 callback = function()
-                    self:showTimetableViewer()
+                    self:openDashboard("todos")
+                end,
+            },
+            {
+                text = _("查看课程表"),
+                callback = function()
+                    self:openDashboard("timetable")
+                end,
+            },
+            {
+                text_func = function()
+                    return "番茄专注钟（" .. self:getPomodoroStatusText() .. "）"
+                end,
+                callback = function()
+                    self:openDashboard("pomodoro")
                 end,
             },
             {
@@ -1271,11 +1972,37 @@ function StudyPanel:addToMainMenu(menu_items)
                     {
                         text_func = function()
                             local url = self.settings.server_url ~= "" and self.settings.server_url or "未设置"
-                            return "服务器地址 (" .. url .. ")"
+                            return "切换 / 管理服务器 (" .. url .. ")"
                         end,
-                        keep_menu_open = true,
-                        callback = function()
-                            self:promptServerUrl()
+                        sub_item_table_func = function()
+                            self:ensureServerProfiles()
+                            local rows = {}
+                            local cur_url = normalizeUrl(self.settings.server_url or "")
+                            for idx, prof in ipairs(self.settings.server_profiles) do
+                                local i_copy = idx
+                                local is_cur = (normalizeUrl(prof.url or "") == cur_url)
+                                table.insert(rows, {
+                                    text = tostring(prof.name or "服务器") .. " (" .. tostring(prof.url or "") .. ")",
+                                    checked_func = function() return is_cur end,
+                                    radio = true,
+                                    callback = function()
+                                        self:selectServerProfile(i_copy)
+                                    end,
+                                })
+                            end
+                            table.insert(rows, {
+                                text = _("+ 新增服务器配置"),
+                                callback = function()
+                                    self:promptAddServerProfile()
+                                end,
+                            })
+                            table.insert(rows, {
+                                text = _("手动编辑当前地址"),
+                                callback = function()
+                                    self:promptServerUrl()
+                                end,
+                            })
+                            return rows
                         end,
                     },
                     {

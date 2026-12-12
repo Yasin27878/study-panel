@@ -12,7 +12,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 from .db import PlannerDB, state_fingerprint
-from .renderer import normalize_dimensions, render_lockscreen
+from .renderer import LOCKSCREEN_THEMES, normalize_dimensions, normalize_theme, render_lockscreen
 from .vision import VisionError, parse_timetable_image, parse_timetable_text
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -30,6 +30,9 @@ class SettingsUpdate(BaseModel):
     encouragement: str | None = None
     evening_switch_hour: int | None = Field(default=None, ge=0, le=24)
     rest_reminder_minutes: int | None = Field(default=None, ge=0, le=180)
+    pomodoro_focus_minutes: int | None = Field(default=None, ge=5, le=120)
+    pomodoro_break_minutes: int | None = Field(default=None, ge=1, le=60)
+    lockscreen_theme: str | None = None
 
 
 class TextItemCreate(BaseModel):
@@ -86,6 +89,23 @@ class TodoToggleRequest(BaseModel):
     done: bool | None = None
 
 
+class PomodoroCompleteRequest(BaseModel):
+    minutes: int = Field(default=25, ge=1, le=180)
+    task_title: str = Field(default="", max_length=120)
+    session_date: str | None = None
+
+
+class OfflineToggleOp(BaseModel):
+    id: int
+    done: bool
+
+
+class OfflineSyncRequest(BaseModel):
+    toggles: list[OfflineToggleOp] = Field(default_factory=list)
+    acks: list[int] = Field(default_factory=list)
+    pomodoros: list[PomodoroCompleteRequest] = Field(default_factory=list)
+
+
 class TemplateCreate(BaseModel):
     title: str = Field(min_length=1, max_length=120)
     category: str = Field(default="学习", max_length=20)
@@ -123,7 +143,7 @@ class PinLoginRequest(BaseModel):
 
 
 def create_app(db_path: str | Path | None = None) -> FastAPI:
-    app = FastAPI(title="Study Panel", version="0.1.9")
+    app = FastAPI(title="Study Panel", version="0.2.0")
     db = PlannerDB(db_path=db_path)
     lockscreen_cache: dict[str, bytes] = {}
 
@@ -131,18 +151,20 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         state: dict[str, Any],
         width: int | None = None,
         height: int | None = None,
-    ) -> tuple[str, int, int, bytes]:
+        theme: str | None = None,
+    ) -> tuple[str, int, int, str, bytes]:
         fingerprint = state_fingerprint(state)
         w, h = normalize_dimensions(width, height)
-        cache_key = f"{fingerprint}:{w}x{h}@{state.get('server_time', '')}"
+        active_theme = normalize_theme(theme or (state.get("settings") or {}).get("lockscreen_theme"))
+        cache_key = f"{fingerprint}:{active_theme}:{w}x{h}@{state.get('server_time', '')}"
         cached = lockscreen_cache.get(cache_key)
         if cached is not None:
-            return fingerprint, w, h, cached
-        png_bytes = render_lockscreen(state, width=w, height=h)
+            return fingerprint, w, h, active_theme, cached
+        png_bytes = render_lockscreen(state, width=w, height=h, theme=active_theme)
         if len(lockscreen_cache) >= LOCKSCREEN_CACHE_MAX_ENTRIES:
             lockscreen_cache.clear()
         lockscreen_cache[cache_key] = png_bytes
-        return fingerprint, w, h, png_bytes
+        return fingerprint, w, h, active_theme, png_bytes
 
     def _admin_pin() -> str:
         return (os.environ.get("ADMIN_PIN") or "").strip()
@@ -204,22 +226,34 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         response.headers["X-StudyPanel-Fingerprint"] = fingerprint
         return {**state, "fingerprint": fingerprint}
 
+    @app.get("/api/lockscreen/themes")
+    def list_lockscreen_themes() -> list[dict[str, str]]:
+        return LOCKSCREEN_THEMES
+
     @app.get("/api/lockscreen.png", dependencies=[Depends(require_device_or_admin)])
-    def get_lockscreen(v: str = "", w: int | None = None, h: int | None = None) -> Response:
+    def get_lockscreen(
+        v: str = "",
+        w: int | None = None,
+        h: int | None = None,
+        theme: str | None = None,
+    ) -> Response:
         # `v` is a client-side cache buster (state fingerprint or timestamp);
         # `w` and `h` allow any Kindle / E-Ink reader to request its native resolution.
         del v
         state = db.get_state()
-        fingerprint, width, height, png_bytes = _render_lockscreen_cached(state, width=w, height=h)
+        fingerprint, width, height, active_theme, png_bytes = _render_lockscreen_cached(
+            state, width=w, height=h, theme=theme
+        )
         return Response(
             content=png_bytes,
             media_type="image/png",
             headers={
                 "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
                 "Pragma": "no-cache",
-                "ETag": f'"{fingerprint}-{width}x{height}"',
+                "ETag": f'"{fingerprint}-{active_theme}-{width}x{height}"',
                 "X-StudyPanel-Fingerprint": fingerprint,
                 "X-StudyPanel-Resolution": f"{width}x{height}",
+                "X-StudyPanel-Theme": active_theme,
                 "X-StudyPanel-Rendered-At": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
             },
         )
@@ -237,6 +271,30 @@ def create_app(db_path: str | Path | None = None) -> FastAPI:
         if not db.ack_reminder(reminder_id):
             raise HTTPException(status_code=404, detail="提醒不存在")
         return {"ok": True}
+
+    @app.post("/api/pomodoro/complete", dependencies=[Depends(require_device_or_admin)])
+    def complete_pomodoro(body: PomodoroCompleteRequest) -> dict[str, Any]:
+        session = db.record_pomodoro(
+            minutes=body.minutes,
+            task_title=body.task_title,
+            session_date=body.session_date,
+        )
+        state = db.get_state()
+        return {"ok": True, "session": session, "pomodoro": state["pomodoro"]}
+
+    @app.post("/api/offline/sync", dependencies=[Depends(require_device_or_admin)])
+    def sync_offline_ops(body: OfflineSyncRequest, response: Response) -> dict[str, Any]:
+        summary = db.apply_offline_ops(
+            toggles=[op.model_dump() for op in body.toggles],
+            acks=body.acks,
+            pomodoros=[p.model_dump() for p in body.pomodoros],
+        )
+        state = db.get_state()
+        fingerprint = state_fingerprint(state)
+        response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["X-StudyPanel-Fingerprint"] = fingerprint
+        return {"ok": True, **summary, "state": {**state, "fingerprint": fingerprint}}
 
     @app.put("/api/settings", dependencies=[Depends(require_admin)])
     def update_settings(body: SettingsUpdate) -> dict[str, Any]:

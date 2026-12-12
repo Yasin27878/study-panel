@@ -202,6 +202,29 @@
       background: #fff;
       box-shadow: 0 8px 24px rgba(0,0,0,0.12);
     }
+    .theme-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+      gap: 8px;
+      margin-bottom: 14px;
+    }
+    .theme-card {
+      border: 1.5px solid var(--border);
+      background: #faf8f3;
+      border-radius: 10px;
+      padding: 10px 12px;
+      cursor: pointer;
+      text-align: left;
+      transition: border-color .15s, background .15s;
+    }
+    .theme-card:hover { border-color: #2d6a4f; }
+    .theme-card.active {
+      border-color: #2d6a4f;
+      background: #edf5ef;
+      box-shadow: 0 0 0 1px #2d6a4f;
+    }
+    .theme-card-name { font-size: 14px; font-weight: 700; color: var(--text); }
+    .theme-card-desc { font-size: 12px; color: var(--muted); margin-top: 3px; line-height: 1.35; }
     .toast {
       position: fixed;
       bottom: 20px;
@@ -266,7 +289,10 @@
       <div class="card">
         <div class="card-head">
           <h2 class="card-title" id="childHeader">今日任务完成进度</h2>
-          <span class="tag" id="progressText">0%</span>
+          <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+            <span class="tag tag-warm" id="pomodoroTodayBadge">🍅 今日专注 0 个 (0分钟)</span>
+            <span class="tag" id="progressText">0%</span>
+          </div>
         </div>
         <div class="progress-bar-wrap"><div class="progress-bar-fill" id="progressBar"></div></div>
         <p class="muted" style="margin:8px 0 0;" id="todayTimetableSummary"></p>
@@ -484,11 +510,19 @@
           <input type="number" id="restMinutesInput" min="0" max="180" style="width:90px;" />
           <button class="btn btn-ghost btn-sm" onclick="saveRestMinutes()">保存间隔</button>
         </div>
+        <div class="row" style="margin-top:10px; padding-top:10px; border-top:1px solid var(--border);">
+          <span class="muted">🍅 番茄钟默认时长：专注</span>
+          <input type="number" id="pomodoroFocusInput" min="5" max="120" style="width:76px;" />
+          <span class="muted">分钟 / 休息</span>
+          <input type="number" id="pomodoroBreakInput" min="1" max="60" style="width:70px;" />
+          <span class="muted">分钟</span>
+          <button class="btn btn-ghost btn-sm" onclick="savePomodoroSettings()">保存番茄钟</button>
+        </div>
       </div>
 
       <div class="card">
         <div class="card-head">
-          <h2 class="card-title">锁屏看板实时预览</h2>
+          <h2 class="card-title">锁屏看板实时预览 & 风格模板</h2>
           <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
             <select id="previewRes" style="width:auto;min-width:190px;padding:6px 10px;font-size:13px;" onchange="onPreviewResChange()">
               <option value="1072x1448">PW3 / PW4 / Voyage / 11 (1072×1448)</option>
@@ -501,6 +535,7 @@
             <button class="btn btn-primary btn-sm" onclick="reloadLockscreen()">刷新预览</button>
           </div>
         </div>
+        <div class="theme-grid" id="lockscreenThemeGrid"></div>
         <div class="preview-box">
           <img id="lockscreenPreview" class="preview-img" src="/api/lockscreen.png" alt="锁屏看板预览" />
         </div>
@@ -512,6 +547,13 @@
 
   <script>
     const DAY_NAMES = ["", "周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+    const LOCKSCREEN_THEMES = [
+      { id: "classic", name: "经典卡片", desc: "均衡卡片布局，信息清晰全面" },
+      { id: "newspaper", name: "极简晨报", desc: "报刊双栏排版，优雅印刷质感" },
+      { id: "notebook", name: "手账方格", desc: "点阵纸面与活页装订，手账笔记风" },
+      { id: "focus", name: "专注海报", desc: "大字突出下一步任务与专注成果" },
+      { id: "dark", name: "夜间反色", desc: "深黑底高对比，夜间暖光护眼" },
+    ];
     let stateData = null;
     let allTimetable = [];
     let selectedWeekday = 1;
@@ -570,7 +612,7 @@
       reloadLockscreen();
     }
 
-    function reloadLockscreen() {
+    function reloadLockscreen(themeOverride) {
       const img = document.getElementById("lockscreenPreview");
       const sel = document.getElementById("previewRes");
       const saved = localStorage.getItem("study_panel_preview_res");
@@ -580,7 +622,33 @@
       if (sel) sel.dataset.inited = "1";
       const val = (sel && sel.value) || "1072x1448";
       const [w, h] = val.split("x");
-      img.src = `/api/lockscreen.png?w=${encodeURIComponent(w)}&h=${encodeURIComponent(h)}&t=${Date.now()}`;
+      const theme = themeOverride || (stateData && stateData.settings && stateData.settings.lockscreen_theme) || "classic";
+      img.src = `/api/lockscreen.png?w=${encodeURIComponent(w)}&h=${encodeURIComponent(h)}&theme=${encodeURIComponent(theme)}&t=${Date.now()}`;
+    }
+
+    function renderLockscreenThemes() {
+      const grid = document.getElementById("lockscreenThemeGrid");
+      if (!grid) return;
+      const cur = (stateData && stateData.settings && stateData.settings.lockscreen_theme) || "classic";
+      grid.innerHTML = LOCKSCREEN_THEMES.map(t => `
+        <button type="button" class="theme-card ${t.id === cur ? "active" : ""}" onclick="selectLockscreenTheme('${t.id}')">
+          <div class="theme-card-name">${t.id === cur ? "✓ " : ""}${esc(t.name)}</div>
+          <div class="theme-card-desc">${esc(t.desc)}</div>
+        </button>
+      `).join("");
+    }
+
+    async function selectLockscreenTheme(themeId) {
+      try {
+        await api("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({ lockscreen_theme: themeId }),
+        });
+        const meta = LOCKSCREEN_THEMES.find(t => t.id === themeId);
+        showToast(`已切换锁屏风格：${meta ? meta.name : themeId}（阅读器下次同步生效）`);
+        await refreshStateOnly();
+        reloadLockscreen(themeId);
+      } catch (e) { showToast(e.message); }
     }
 
     function esc(s) {
@@ -596,12 +664,17 @@
       document.getElementById("childHeader").textContent = `${stateData.settings.child_name} 的今日完成度 (${stateData.stats.done}/${stateData.stats.total})`;
       document.getElementById("progressText").textContent = `${stateData.stats.percent}%`;
       document.getElementById("progressBar").style.width = `${stateData.stats.percent}%`;
+      const pomo = stateData.pomodoro || { today_count: 0, today_minutes: 0 };
+      document.getElementById("pomodoroTodayBadge").textContent = `🍅 今日专注 ${pomo.today_count || 0} 个 (${pomo.today_minutes || 0}分钟)`;
 
       document.getElementById("encouragementInput").value = stateData.settings.encouragement || "";
       document.getElementById("childNameInput").value = stateData.settings.child_name || "";
       document.getElementById("parentTitleInput").value = stateData.settings.parent_title || "";
       document.getElementById("eveningHourInput").value = stateData.settings.evening_switch_hour;
       document.getElementById("restMinutesInput").value = stateData.settings.rest_reminder_minutes;
+      document.getElementById("pomodoroFocusInput").value = stateData.settings.pomodoro_focus_minutes || 25;
+      document.getElementById("pomodoroBreakInput").value = stateData.settings.pomodoro_break_minutes || 5;
+      renderLockscreenThemes();
 
       const courses = stateData.active_timetable || [];
       const ttText = courses.length
@@ -1063,6 +1136,20 @@
           }),
         });
         showToast("护眼提醒间隔已保存");
+        await refreshStateOnly();
+      } catch (e) { showToast(e.message); }
+    }
+
+    async function savePomodoroSettings() {
+      try {
+        await api("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({
+            pomodoro_focus_minutes: Number(document.getElementById("pomodoroFocusInput").value || 25),
+            pomodoro_break_minutes: Number(document.getElementById("pomodoroBreakInput").value || 5),
+          }),
+        });
+        showToast("番茄钟默认时长已保存");
         await refreshStateOnly();
       } catch (e) { showToast(e.message); }
     }
